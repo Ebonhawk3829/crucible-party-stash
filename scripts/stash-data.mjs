@@ -25,7 +25,8 @@ export function _log(...args) {
  */
 const _stashLocks = new Map();
 
-export function _withStashLock(actorId, fn) {
+// Not exported: every locked operation goes through _stashTransaction below.
+function _withStashLock(actorId, fn) {
   if (!_stashLocks.has(actorId)) {
     _stashLocks.set(actorId, Promise.resolve());
   }
@@ -55,12 +56,278 @@ export function _readStash(groupActor) {
   });
 }
 
-export function _getStash(groupActor) {
-  return foundry.utils.deepClone(_readStash(groupActor));
+/**
+ * Find one stash entry by id, read-only. Returns the live entry: do not mutate
+ * it — changes go through _stashTransaction.
+ * @param {Actor} groupActor
+ * @param {string} stashId
+ * @returns {object|undefined}
+ */
+export function _findStashEntry(groupActor, stashId) {
+  return _readStash(groupActor).find(e => e._stashId === stashId);
 }
 
-export async function _setStash(groupActor, stash) {
-  await groupActor.setFlag(MODULE_ID, "stash", stash);
+/* ─── Stash storage: the one way in ──────────────────────────────
+ * Every change to the stash, the currency pool, or the last-sale record goes
+ * through _stashTransaction. It takes the per-actor lock, hands the callback a
+ * working copy (a StashTransaction), and when the callback finishes writes
+ * whatever changed back in ONE actor update — so a multi-part change (e.g.
+ * Sell All: remove items + add coin + record the sale) lands entirely or not
+ * at all. If the callback throws or returns early, nothing it changed is saved.
+ *
+ * Nothing outside this file writes the stash flags directly. That keeps the
+ * storage format (today: item snapshots in a flag) swappable in one place.
+ *
+ * Deadlock rule: never call _addCurrency / _subtractCurrency / another
+ * _stashTransaction for the same actor from inside a transaction callback —
+ * use the tx methods instead.
+ * ──────────────────────────────────────────────────────────────── */
+
+class StashTransaction {
+  #entries;
+  #currency;
+  #lastSale;
+  #dirty = new Set();
+  #afterCommit = [];
+
+  constructor(groupActor) {
+    this.#entries = foundry.utils.deepClone(_readStash(groupActor));
+    this.#currency = _normalizeShape(groupActor.getFlag(MODULE_ID, "currency"));
+    this.#lastSale = foundry.utils.deepClone(groupActor.getFlag(MODULE_ID, "lastSale") ?? null);
+  }
+
+  #index(stashId) {
+    return this.#entries.findIndex(e => e._stashId === stashId);
+  }
+
+  /* ── Reading (all return copies; edit via the methods below) ── */
+
+  /** Copy of every entry. */
+  get entries() {
+    return foundry.utils.deepClone(this.#entries);
+  }
+
+  /** Copy of the entry with this id, or null. */
+  get(stashId) {
+    const entry = this.#entries[this.#index(stashId)];
+    return entry ? foundry.utils.deepClone(entry) : null;
+  }
+
+  /** Copy of the first entry matching a predicate, or null. */
+  find(predicate) {
+    const entry = this.#entries.find(predicate);
+    return entry ? foundry.utils.deepClone(entry) : null;
+  }
+
+  /** Copies of every entry matching a predicate. */
+  filter(predicate) {
+    return foundry.utils.deepClone(this.#entries.filter(predicate));
+  }
+
+  /** Capacity check against the working copy: {ok, max}. */
+  get capacity() {
+    return _checkStashCapacity(this.#entries);
+  }
+
+  /* ── Item changes ── */
+
+  /**
+   * Add a new entry (no merging, no capacity check — callers check
+   * `capacity` first). Gets a fresh _stashId.
+   * @param {object} itemData             item.toObject() or an existing entry to copy
+   * @param {object} [options]
+   * @param {number} [options.quantity]   overrides system.quantity
+   * @param {boolean} [options.forSale]   place it in the Sell Pile
+   * @returns {object} copy of the new entry
+   */
+  add(itemData, { quantity, forSale = false } = {}) {
+    const entry = foundry.utils.deepClone(itemData);
+    entry._stashId = foundry.utils.randomID();
+    if (forSale) entry._stashForSale = true;
+    else delete entry._stashForSale;
+    if (quantity !== undefined) {
+      entry.system ??= {};
+      entry.system.quantity = quantity;
+    }
+    this.#entries.push(entry);
+    this.#dirty.add("stash");
+    return foundry.utils.deepClone(entry);
+  }
+
+  /**
+   * Put items into the stash the way a deposit does: merge into a matching
+   * stack in the same pile if there is one, otherwise add a new entry.
+   * @param {object} itemData
+   * @param {number} quantity
+   * @param {object} [options]
+   * @param {boolean} [options.forSale]
+   * @returns {{entry: object, merged: boolean}|null}  null if the stash is full
+   */
+  deposit(itemData, quantity, { forSale = false } = {}) {
+    const probe = foundry.utils.deepClone(itemData);
+    if (forSale) probe._stashForSale = true;
+    else delete probe._stashForSale;
+    if (_isStackable(probe)) {
+      const match = this.#entries.find(e => _stashEntryMatches(e, probe));
+      if (match) {
+        this.setQuantity(match._stashId, (match.system?.quantity ?? 1) + quantity);
+        return { entry: this.get(match._stashId), merged: true };
+      }
+    }
+    if (!this.capacity.ok) return null;
+    return { entry: this.add(itemData, { quantity, forSale }), merged: false };
+  }
+
+  /**
+   * Set an entry's quantity. Zero or less removes the entry.
+   * @returns {boolean} whether the entry existed
+   */
+  setQuantity(stashId, quantity) {
+    const idx = this.#index(stashId);
+    if (idx === -1) return false;
+    if (quantity <= 0) {
+      this.#entries.splice(idx, 1);
+    } else {
+      this.#entries[idx].system ??= {};
+      this.#entries[idx].system.quantity = quantity;
+    }
+    this.#dirty.add("stash");
+    return true;
+  }
+
+  /** Remove an entry. @returns {object|null} copy of the removed entry */
+  remove(stashId) {
+    const idx = this.#index(stashId);
+    if (idx === -1) return null;
+    const [removed] = this.#entries.splice(idx, 1);
+    this.#dirty.add("stash");
+    return removed;
+  }
+
+  /** Move a whole entry into or out of the Sell Pile. @returns {boolean} */
+  setForSale(stashId, forSale) {
+    const entry = this.#entries[this.#index(stashId)];
+    if (!entry) return false;
+    if (forSale) entry._stashForSale = true;
+    else delete entry._stashForSale;
+    this.#dirty.add("stash");
+    return true;
+  }
+
+  /**
+   * Replace an entry's data wholesale (used by the compendium resync). The
+   * entry keeps its _stashId and pile regardless of what `data` holds.
+   * @returns {boolean}
+   */
+  replace(stashId, data) {
+    const idx = this.#index(stashId);
+    if (idx === -1) return false;
+    const old = this.#entries[idx];
+    const next = foundry.utils.deepClone(data);
+    next._stashId = old._stashId;
+    if (_isForSale(old)) next._stashForSale = true;
+    else delete next._stashForSale;
+    this.#entries[idx] = next;
+    this.#dirty.add("stash");
+    return true;
+  }
+
+  /**
+   * Put back an exact snapshot (same _stashId, same pile), ignoring capacity.
+   * For undo only — the entry must have been removed from this stash before.
+   */
+  restore(entry) {
+    this.#entries.push(foundry.utils.deepClone(entry));
+    this.#dirty.add("stash");
+  }
+
+  /* ── Currency ── */
+
+  /** Copy of the pool as a shaped object. */
+  get currency() {
+    return { ...this.#currency };
+  }
+
+  set currency(shape) {
+    this.#currency = _normalizeShape(shape);
+    this.#dirty.add("currency");
+  }
+
+  /** Add a shaped amount to the pool. */
+  addCurrency(amounts) {
+    this.currency = _sumCurrency(this.#currency, amounts);
+  }
+
+  /**
+   * Take a shaped amount from the pool.
+   * @returns {boolean} false (and no change) if the pool can't cover it
+   */
+  subtractCurrency(amounts) {
+    const next = _diffCurrency(this.#currency, amounts);
+    if (next === null) return false;
+    this.currency = next;
+    return true;
+  }
+
+  /* ── Last sale (undo record) ── */
+
+  get lastSale() {
+    return foundry.utils.deepClone(this.#lastSale);
+  }
+
+  set lastSale(record) {
+    this.#lastSale = record ? foundry.utils.deepClone(record) : null;
+    this.#dirty.add("lastSale");
+  }
+
+  /* ── Follow-up work ── */
+
+  /**
+   * Run `fn` after the stash has been saved, while the lock is still held.
+   * For changes to OTHER documents that must follow a successful stash write
+   * and must not interleave with another stash operation (e.g. taking the
+   * deposited items off the source actor). Skipped if the callback throws or
+   * the save fails. Errors thrown by `fn` propagate to the caller.
+   * @param {() => any|Promise<any>} fn
+   */
+  afterCommit(fn) {
+    this.#afterCommit.push(fn);
+  }
+
+  /** @internal */
+  get _afterCommitFns() {
+    return this.#afterCommit;
+  }
+
+  /** The actor update for everything changed, or null if nothing was. */
+  _buildUpdate() {
+    if (!this.#dirty.size) return null;
+    const update = {};
+    const base = `flags.${MODULE_ID}`;
+    if (this.#dirty.has("stash")) update[`${base}.stash`] = this.#entries;
+    if (this.#dirty.has("currency")) update[`${base}.currency`] = this.#currency;
+    if (this.#dirty.has("lastSale")) update[`${base}.lastSale`] = this.#lastSale;
+    return update;
+  }
+}
+
+/**
+ * Change the stash. The callback gets a StashTransaction; whatever it changes
+ * is written in one update after it returns. Its return value is passed back.
+ * @template T
+ * @param {Actor} groupActor
+ * @param {(tx: StashTransaction) => T|Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+export function _stashTransaction(groupActor, fn) {
+  return _withStashLock(groupActor.id, async () => {
+    const tx = new StashTransaction(groupActor);
+    const result = await fn(tx);
+    const update = tx._buildUpdate();
+    if (update) await groupActor.update(update);
+    for (const after of tx._afterCommitFns) await after();
+    return result;
+  });
 }
 
 export function _checkStashCapacity(stash) {
@@ -229,23 +496,12 @@ export function _getCurrency(groupActor) {
 }
 
 /**
- * Write the party currency pool from a shaped object.
- * @param {Actor} groupActor
- * @param {Record<string, number>} shape
- */
-export async function _setCurrency(groupActor, shape) {
-  await groupActor.setFlag(MODULE_ID, "currency", _normalizeShape(shape));
-}
-
-/**
  * Add a shaped amount to a pool, WITHOUT taking the stash lock. Pure: reads no
  * actor and writes nothing. In shapeless mode the amounts are summed to base
  * units and re-allocated greedily (matching v1.5.0 behavior); in shaped mode
  * each denomination is added separately.
  *
- * The locked `_addCurrency` and the Sell All flow both build on this. They must
- * not call `_addCurrency` from inside their own `_withStashLock` — that would
- * deadlock on the per-actor mutex — so the pure step is factored out here.
+ * StashTransaction#addCurrency builds on this.
  * @param {Record<string, number>} current
  * @param {Record<string, number>} add
  * @returns {Record<string, number>} the new pool
@@ -291,11 +547,9 @@ export function _diffCurrency(current, sub) {
  * @param {Record<string, number>} amounts  per-denomination counts to add
  */
 export async function _addCurrency(groupActor, amounts) {
-  const add = _normalizeShape(amounts);
-  return _withStashLock(groupActor.id, async () => {
-    const next = _sumCurrency(_getCurrency(groupActor), add);
-    await _setCurrency(groupActor, next);
-    return next;
+  return _stashTransaction(groupActor, tx => {
+    tx.addCurrency(amounts);
+    return tx.currency;
   });
 }
 
@@ -306,12 +560,9 @@ export async function _addCurrency(groupActor, amounts) {
  * @returns {Promise<Record<string, number>|null>} the new pool, or null if insufficient
  */
 export async function _subtractCurrency(groupActor, amounts) {
-  const sub = _normalizeShape(amounts);
-  return _withStashLock(groupActor.id, async () => {
-    const next = _diffCurrency(_getCurrency(groupActor), sub);
-    if (next === null) return null;
-    await _setCurrency(groupActor, next);
-    return next;
+  return _stashTransaction(groupActor, tx => {
+    if (!tx.subtractCurrency(amounts)) return null;
+    return tx.currency;
   });
 }
 
@@ -435,12 +686,12 @@ export function _formatCurrency(amount) {
 
 /* ─── Sell All / Undo ────────────────────────────────────────────
  * Converts every entry in the Sell Pile to currency at a chosen percentage of
- * its value. The operation runs under one stash lock and touches two flags
- * (stash + currency) plus the undo record, so it is written defensively: the
- * transient "before" state is captured and restored if any write throws.
+ * its value. The operation touches the stash, the currency pool and the undo
+ * record, all in one _stashTransaction, so they are saved in a single update.
  *
  * A single `lastSale` flag holds the most recent sale so it can be undone; the
- * next sale overwrites it and an undo clears it, keeping the record to one.
+ * next sale overwrites it and an undo clears it (to null), keeping the record
+ * to one.
  * ──────────────────────────────────────────────────────────────── */
 
 /** The most recent sale record for a group, or null. */
@@ -456,37 +707,19 @@ export function _readLastSale(groupActor) {
  * @returns {Promise<{count:number, baseTotal:number, payout:number, currencyAdded:Record<string,number>}|{empty:true}>}
  */
 export async function _sellPile(groupActor, pct) {
-  return _withStashLock(groupActor.id, async () => {
-    const stashBefore = _getStash(groupActor);
-    const entries = stashBefore.filter(_isForSale);
+  // One transaction, so the items leaving, the coin arriving, and the undo
+  // record are written together — a partial sale can't happen.
+  return _stashTransaction(groupActor, tx => {
+    const entries = tx.filter(_isForSale);
     if (!entries.length) return { empty: true };
 
-    const poolBefore = _getCurrency(groupActor);
     const baseTotal = entries.reduce((sum, e) => sum + _itemValueInfo(e).total, 0);
     const payout = Math.max(Math.round(baseTotal * (Number(pct) || 0) / 100), 0);
     const currencyAdded = _normalizeShape(crucible.api.documents.CrucibleActor.allocateCurrency(payout));
-    const newPool = _sumCurrency(poolBefore, currencyAdded);
-    const remaining = stashBefore.filter(e => !_isForSale(e));
-    const record = {
-      at: Date.now(),
-      pct,
-      baseTotal,
-      payout,
-      currencyAdded,
-      entries: foundry.utils.deepClone(entries)
-    };
 
-    try {
-      await groupActor.setFlag(MODULE_ID, "lastSale", record);
-      await _setCurrency(groupActor, newPool);
-      await _setStash(groupActor, remaining);
-    } catch (err) {
-      // Best-effort rollback: a partial sale (items gone without coin, or coin
-      // with the items still present) is worse than no sale at all.
-      await _setCurrency(groupActor, poolBefore).catch(() => {});
-      await _setStash(groupActor, stashBefore).catch(() => {});
-      throw err;
-    }
+    for (const entry of entries) tx.remove(entry._stashId);
+    tx.addCurrency(currencyAdded);
+    tx.lastSale = { at: Date.now(), pct, baseTotal, payout, currencyAdded, entries };
 
     return { count: entries.length, baseTotal, payout, currencyAdded };
   });
@@ -500,27 +733,16 @@ export async function _sellPile(groupActor, pct) {
  * @returns {Promise<{count:number, removed:number, pct:number}|{none:true}|{insufficient:true}>}
  */
 export async function _undoLastSale(groupActor) {
-  return _withStashLock(groupActor.id, async () => {
-    const record = _readLastSale(groupActor);
+  return _stashTransaction(groupActor, tx => {
+    const record = tx.lastSale;
     if (!record || !Array.isArray(record.entries) || !record.entries.length) return { none: true };
 
-    const poolBefore = _getCurrency(groupActor);
-    const newPool = _diffCurrency(poolBefore, record.currencyAdded);
-    if (newPool === null) return { insufficient: true };
+    // Nothing has changed yet if this fails, so returning saves nothing.
+    if (!tx.subtractCurrency(record.currencyAdded)) return { insufficient: true };
 
-    const stashBefore = _getStash(groupActor);
     // Capacity is intentionally ignored here: undo is a corrective action.
-    const restored = [...stashBefore, ...foundry.utils.deepClone(record.entries)];
-
-    try {
-      await _setCurrency(groupActor, newPool);
-      await _setStash(groupActor, restored);
-      await groupActor.unsetFlag(MODULE_ID, "lastSale");
-    } catch (err) {
-      await _setCurrency(groupActor, poolBefore).catch(() => {});
-      await _setStash(groupActor, stashBefore).catch(() => {});
-      throw err;
-    }
+    for (const entry of record.entries) tx.restore(entry);
+    tx.lastSale = null;
 
     return { count: record.entries.length, removed: record.payout, pct: record.pct };
   });
@@ -669,74 +891,66 @@ export async function _resyncStashFromCompendium() {
   const upstreamCache = new Map();
 
   for (const groupActor of groups) {
-    const stash = _readStash(groupActor);
-    if (!stash.length) continue;
+    if (!_readStash(groupActor).length) continue;
 
-    let changed = false;
-    const next = [];
+    await _stashTransaction(groupActor, async tx => {
+      for (const entry of tx.entries) {
+        const upstream = await _resolveUpstream(entry, upstreamCache);
 
-    for (const entry of stash) {
-      const upstream = await _resolveUpstream(entry, upstreamCache);
+        // No compendium lineage: a hand-made or imported item. Leave it alone.
+        if (!upstream) {
+          stats.skipped++;
+          continue;
+        }
 
-      // No compendium lineage: a hand-made or imported item. Leave it alone.
-      if (!upstream) {
-        stats.skipped++;
-        next.push(entry);
-        continue;
+        const sourceUuid = entry._stats?.compendiumSource ?? null;
+        if (!sourceUuid) {
+          stats.unresolved++;
+          continue;
+        }
+
+        const upstreamSource = upstream.toObject();
+        const updated = {
+          ...entry,
+          name: upstreamSource.name,
+          img: upstreamSource.img,
+          type: upstreamSource.type,
+          system: foundry.utils.deepClone(upstreamSource.system)
+        };
+
+        // Restore player state that upstream must not clobber.
+        // Mirrors Crucible's stateFields, plus the stash's own bookkeeping.
+        const stateFields = [
+          ...(upstream.system?.constructor?.STATEFUL_FIELDS ?? []),
+          "quantity", "quality", "enchantment", "slot", "loaded", "uses"
+        ];
+        for (const field of stateFields) {
+          const value = entry.system?.[field];
+          if (value !== undefined) updated.system[field] = foundry.utils.deepClone(value);
+        }
+        updated._stashId = entry._stashId;
+
+        // Preserve embedded affix effects, which are player-applied enchantments
+        // rather than part of the upstream definition.
+        if (entry.effects?.length) updated.effects = foundry.utils.deepClone(entry.effects);
+
+        // foundry.utils.equals is the public deep-equality helper; there is no
+        // `objectsEqual`. Using a non-existent function here would throw on the
+        // first entry that actually needed updating.
+        if (foundry.utils.equals(entry, updated)) {
+          stats.skipped++;
+          continue;
+        }
+
+        _log("resync: updated", {
+          group: groupActor.name,
+          before: entry.name,
+          after: updated.name
+        });
+        stats.updated++;
+        tx.replace(entry._stashId, updated);
       }
-
-      const sourceUuid = entry._stats?.compendiumSource ?? null;
-      if (!sourceUuid) {
-        stats.unresolved++;
-        next.push(entry);
-        continue;
-      }
-
-      const upstreamSource = upstream.toObject();
-      const updated = {
-        ...entry,
-        name: upstreamSource.name,
-        img: upstreamSource.img,
-        type: upstreamSource.type,
-        system: foundry.utils.deepClone(upstreamSource.system)
-      };
-
-      // Restore player state that upstream must not clobber.
-      // Mirrors Crucible's stateFields, plus the stash's own bookkeeping.
-      const stateFields = [
-        ...(upstream.system?.constructor?.STATEFUL_FIELDS ?? []),
-        "quantity", "quality", "enchantment", "slot", "loaded", "uses"
-      ];
-      for (const field of stateFields) {
-        const value = entry.system?.[field];
-        if (value !== undefined) updated.system[field] = foundry.utils.deepClone(value);
-      }
-      updated._stashId = entry._stashId;
-
-      // Preserve embedded affix effects, which are player-applied enchantments
-      // rather than part of the upstream definition.
-      if (entry.effects?.length) updated.effects = foundry.utils.deepClone(entry.effects);
-
-      // foundry.utils.equals is the public deep-equality helper; there is no
-      // `objectsEqual`. Using a non-existent function here would throw on the
-      // first entry that actually needed updating.
-      if (foundry.utils.equals(entry, updated)) {
-        stats.skipped++;
-        next.push(entry);
-        continue;
-      }
-
-      _log("resync: updated", {
-        group: groupActor.name,
-        before: entry.name,
-        after: updated.name
-      });
-      stats.updated++;
-      changed = true;
-      next.push(updated);
-    }
-
-    if (changed) await _setStash(groupActor, next);
+    });
   }
 
   _log("resync: complete", stats);

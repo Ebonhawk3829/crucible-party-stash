@@ -10,9 +10,9 @@
 
 import {
   MODULE_ID,
-  _readStash, _getStash, _setStash,
-  _isStackable, _stashEntryMatches, _withStashLock, _stripStashFields,
-  _getCurrency, _setCurrency, _addCurrency, _subtractCurrency,
+  _findStashEntry, _stashTransaction,
+  _isStackable, _stashEntryMatches, _stripStashFields,
+  _getCurrency, _addCurrency, _subtractCurrency,
   _formatCurrency, _resolveGroupMembers, _isShapedCurrency, _log
 } from "./stash-data.mjs";
 
@@ -166,11 +166,9 @@ async function _promptPile(title) {
  */
 
 async function _transferFromStash(groupActor, stashId, targetActor, quantity) {
-  return _withStashLock(groupActor.id, async () => {
-    const stash = _getStash(groupActor);
-    const entryIdx = stash.findIndex(e => e._stashId === stashId);
-    if (entryIdx === -1) return null;
-    const entry = stash[entryIdx];
+  return _stashTransaction(groupActor, async tx => {
+    const entry = tx.get(stashId);
+    if (!entry) return null;
     _log("_transferFromStash", {
       entry: entry.name,
       target: targetActor.name,
@@ -206,13 +204,8 @@ async function _transferFromStash(groupActor, stashId, targetActor, quantity) {
     }
     if (!created.length) return null;
 
-    const remaining = entryQty - takeQty;
-    if (remaining > 0) {
-      entry.system.quantity = remaining;
-    } else {
-      stash.splice(entryIdx, 1);
-    }
-    await _setStash(groupActor, stash);
+    // Zero remaining removes the entry.
+    tx.setQuantity(stashId, entryQty - takeQty);
 
     return entry.name;
   });
@@ -226,8 +219,7 @@ async function _transferFromStash(groupActor, stashId, targetActor, quantity) {
 
 async function _initiateTransferToActor(groupActor, stashId, targetActor, { mode = "give" } = {}) {
   // Read outside lock for dialog — entry snapshot may be stale, validated inside lock
-  const stash = _readStash(groupActor);
-  const entry = stash.find(e => e._stashId === stashId);
+  const entry = _findStashEntry(groupActor, stashId);
   _log("_initiateTransferToActor", {
     stashId,
     found: !!entry,

@@ -8,9 +8,9 @@
 
 import {
   MODULE_ID,
-  _readStash, _getStash, _setStash, _checkStashCapacity,
-  _isStackable, _stashEntryMatches, _sameStackItem, _isForSale, _isSaleable,
-  _withStashLock, _readLastSale, _sellPile, _undoLastSale,
+  _readStash, _findStashEntry, _stashTransaction, _checkStashCapacity,
+  _isStackable, _sameStackItem, _isForSale, _isSaleable,
+  _readLastSale, _sellPile, _undoLastSale,
   _getCurrency, _formatCurrency, _isShapedCurrency, _resolveGroupMembers, _log,
   _itemValueInfo, _baseItemName
 } from "./stash-data.mjs";
@@ -169,7 +169,7 @@ function _canGiveToAnyone(groupActor) {
  * Crucible's own group-sheet context is merged with. */
 
 function _prepareStashContext(groupActor, isEditable) {
-  const items = _getStash(groupActor);
+  const items = _readStash(groupActor);
   const localized = items.map(item => {
     const value = _itemValueInfo(item);
     return {
@@ -313,7 +313,7 @@ function _activateStashDropListeners(stashTab, groupActor) {
     }
 
     // ── Stash mutation under lock ──
-    const result = await _withStashLock(groupActor.id, async () => {
+    const result = await _stashTransaction(groupActor, async tx => {
       // Re-validate source — it may have changed while dialogs were open
       const currentSrc = src instanceof Actor ? game.actors.get(src.id) : null;
       if (currentSrc) {
@@ -329,47 +329,39 @@ function _activateStashDropListeners(stashTab, groupActor) {
         }
       }
 
-      const s = _getStash(groupActor);
-      const itemData = foundry.utils.deepClone(incomingData);
-      if (toForSale) itemData._stashForSale = true;
-
-      const mergeIdx = _isStackable(itemData)
-        ? s.findIndex(e => _stashEntryMatches(e, itemData))
-        : -1;
-      if (mergeIdx !== -1) {
-        s[mergeIdx].system.quantity = (s[mergeIdx].system.quantity ?? 1) + chosenQty;
-        await _setStash(groupActor, s);
-        return { name: item.name, merged: true, totalQty: s[mergeIdx].system.quantity };
-      }
-
-      const cap = _checkStashCapacity(s);
-      if (!cap.ok) {
-        ui.notifications.warn(game.i18n.format("CRUCIBLE_PARTY_STASH.StashFull", { capacity: cap.max }));
+      const deposited = tx.deposit(incomingData, chosenQty, { forSale: toForSale });
+      if (!deposited) {
+        ui.notifications.warn(game.i18n.format("CRUCIBLE_PARTY_STASH.StashFull", { capacity: tx.capacity.max }));
         return null;
       }
+      // ── Source-side mutation: only after the stash write succeeds, and still
+      // under the lock, so a second deposit of the same stack (another dialog
+      // that was open at the same time) sees the reduced quantity. The
+      // remainder is computed from the item's quantity NOW, never from the
+      // quantity captured when the drag started — that stale value used to
+      // hand units back to the source and duplicate items.
+      if (currentSrc && currentSrc.id !== groupActor.id) {
+        tx.afterCommit(async () => {
+          try {
+            const liveItem = currentSrc.items.get(item.id);
+            if (!liveItem) throw new Error("source item no longer exists");
+            const liveQty = foundry.utils.getProperty(liveItem, "system.quantity") ?? 1;
+            if (chosenQty < liveQty) {
+              await currentSrc.updateEmbeddedDocuments("Item", [{ _id: item.id, "system.quantity": liveQty - chosenQty }]);
+            } else {
+              await currentSrc.deleteEmbeddedDocuments("Item", [item.id]);
+            }
+          } catch (err) {
+            console.error(`${MODULE_ID} | Failed to remove item from source after stash write`, err);
+            ui.notifications.error(game.i18n.format("CRUCIBLE_PARTY_STASH.SourceRemovalFailed", { name: item.name }));
+          }
+        });
+      }
 
-      itemData._stashId = foundry.utils.randomID();
-      itemData.system.quantity = chosenQty;
-      s.push(itemData);
-      await _setStash(groupActor, s);
-      return { name: item.name, merged: false };
+      return { name: item.name, merged: deposited.merged, totalQty: deposited.entry.system?.quantity };
     });
 
     if (!result) return;
-
-    // ── Source-side mutation: only after stash write succeeds ──
-    if (src instanceof Actor && src.id !== groupActor.id) {
-      try {
-        if (chosenQty < srcItemQty) {
-          await src.updateEmbeddedDocuments("Item", [{ _id: item.id, "system.quantity": srcItemQty - chosenQty }]);
-        } else {
-          await src.deleteEmbeddedDocuments("Item", [item.id]);
-        }
-      } catch (err) {
-        console.error(`${MODULE_ID} | Failed to remove item from source after stash write`, err);
-        ui.notifications.error(game.i18n.format("CRUCIBLE_PARTY_STASH.SourceRemovalFailed", { name: item.name }));
-      }
-    }
 
     if (result.merged) {
       ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.MergedWithStash", { name: result.name, quantity: result.totalQty }));
@@ -387,8 +379,7 @@ function _activateStashDropListeners(stashTab, groupActor) {
 
 async function _editStashQuantity(groupActor, stashId) {
   // Read outside lock for dialog — entry snapshot may be stale, validated inside lock
-  const stash = _readStash(groupActor);
-  const entry = stash.find(e => e._stashId === stashId);
+  const entry = _findStashEntry(groupActor, stashId);
   if (!entry) return;
 
   const currentQty = entry.system?.quantity ?? 1;
@@ -401,13 +392,9 @@ async function _editStashQuantity(groupActor, stashId) {
   );
   if (newQty === null || newQty === currentQty) return;
 
-  const updated = await _withStashLock(groupActor.id, async () => {
-    const s = _getStash(groupActor);
-    const idx = s.findIndex(e => e._stashId === stashId);
-    if (idx === -1) return null;
-    s[idx].system.quantity = newQty;
-    await _setStash(groupActor, s);
-    return s[idx];
+  const updated = await _stashTransaction(groupActor, tx => {
+    if (!tx.setQuantity(stashId, newQty)) return null;
+    return tx.get(stashId);
   });
 
   if (updated) {
@@ -425,8 +412,7 @@ async function _editStashQuantity(groupActor, stashId) {
  * an item exist. Dialogs run outside the lock; the entry is re-validated inside.
  */
 async function _moveStashToPile(groupActor, stashId) {
-  const stash = _readStash(groupActor);
-  const entry = stash.find(e => e._stashId === stashId);
+  const entry = _findStashEntry(groupActor, stashId);
   if (!entry) return;
 
   // Defense-in-depth: the control is inert for valueless items, but a crafted
@@ -455,48 +441,39 @@ async function _moveStashToPile(groupActor, stashId) {
     if (!moveQty) return;
   }
 
-  const result = await _withStashLock(groupActor.id, async () => {
-    const s = _getStash(groupActor);
-    const idx = s.findIndex(e => e._stashId === stashId);
-    if (idx === -1) return null;
-    const source = s[idx];
+  const result = await _stashTransaction(groupActor, tx => {
+    const source = tx.get(stashId);
+    if (!source) return null;
     const sourceQty = source.system?.quantity ?? 1;
     const qty = Math.min(moveQty, sourceQty);
     if (qty <= 0) return null;
 
     // Existing entry of the same item already in the destination pile.
-    const destIdx = s.findIndex((e, i) =>
-      i !== idx && _sameStackItem(e, source) && _isForSale(e) === toForSale
+    const dest = tx.find(e =>
+      e._stashId !== stashId && _sameStackItem(e, source) && _isForSale(e) === toForSale
     );
 
     if (qty >= sourceQty) {
-      // Whole entry moves: merge into the destination, or flip its flag in place.
-      if (destIdx !== -1) {
-        s[destIdx].system.quantity = (s[destIdx].system.quantity ?? 1) + sourceQty;
-        s.splice(idx, 1);
-      } else if (toForSale) {
-        source._stashForSale = true;
+      // Whole entry moves: merge into the destination, or flip its pile in place.
+      if (dest) {
+        tx.setQuantity(dest._stashId, (dest.system?.quantity ?? 1) + sourceQty);
+        tx.remove(stashId);
       } else {
-        delete source._stashForSale;
+        tx.setForSale(stashId, toForSale);
       }
     } else {
-      // Partial split: shave the source, add to (or create) the destination.
-      source.system.quantity = sourceQty - qty;
-      if (destIdx !== -1) {
-        s[destIdx].system.quantity = (s[destIdx].system.quantity ?? 1) + qty;
+      // Partial split: add to (or create) the destination, shave the source.
+      // Capacity is checked before anything changes.
+      if (dest) {
+        tx.setQuantity(dest._stashId, (dest.system?.quantity ?? 1) + qty);
       } else {
-        const cap = _checkStashCapacity(s);
+        const cap = tx.capacity;
         if (!cap.ok) return { full: true, max: cap.max };
-        const split = foundry.utils.deepClone(source);
-        split._stashId = foundry.utils.randomID();
-        if (toForSale) split._stashForSale = true;
-        else delete split._stashForSale;
-        split.system.quantity = qty;
-        s.push(split);
+        tx.add(source, { quantity: qty, forSale: toForSale });
       }
+      tx.setQuantity(stashId, sourceQty - qty);
     }
 
-    await _setStash(groupActor, s);
     return { name: source.name, qty, toForSale, partial: qty < sourceQty };
   });
 
@@ -721,14 +698,7 @@ function _activateStashActionListeners(stashTab, groupActor) {
     }
 
     if (action === "remove") {
-      const removed = await _withStashLock(groupActor.id, async () => {
-        const s = _getStash(groupActor);
-        const idx = s.findIndex(e => e._stashId === stashId);
-        if (idx === -1) return null;
-        const [item] = s.splice(idx, 1);
-        await _setStash(groupActor, s);
-        return item;
-      });
+      const removed = await _stashTransaction(groupActor, tx => tx.remove(stashId));
       if (!removed) return;
       ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.ItemRemoved", { name: removed.name }));
       return;
@@ -783,7 +753,7 @@ function _activateStashActionListeners(stashTab, groupActor) {
         const name = await _initiateTransferToActor(groupActor, stashId, target, { mode });
         if (name) ui.notifications.info(game.i18n.format(`CRUCIBLE_PARTY_STASH.${doneKey}`, { name, target: target.name }));
       } catch (err) {
-        // _withStashLock logs and rethrows; without this the rejection is
+        // The stash lock logs and rethrows; without this the rejection is
         // unhandled and the click appears to do nothing at all.
         console.error(`${MODULE_ID} | ${isGM ? "Give" : "Take"} to ${target.name} failed`, err);
         ui.notifications.error(game.i18n.format(`CRUCIBLE_PARTY_STASH.${failedKey}`, { target: target.name }));
@@ -799,8 +769,7 @@ function _activateStashActionListeners(stashTab, groupActor) {
     const li = ev.target.closest(".stash-item[data-stash-id]");
     if (!li) return;
     const stashId = li.dataset.stashId;
-    const stash = _readStash(groupActor);
-    const itemData = stash.find(e => e._stashId === stashId);
+    const itemData = _findStashEntry(groupActor, stashId);
     if (!itemData) return;
     ev.dataTransfer.setData("text/plain", JSON.stringify({
       type: "Item",
