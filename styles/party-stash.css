@@ -47,6 +47,13 @@
   margin-top: 0.25rem;
 }
 
+/* GM-only: some old entries could not be converted. */
+.crucible.actor-group .stash-notice {
+  margin: 0 0 0.5rem;
+  text-align: center;
+  color: var(--color-warm-1, #d4af37);
+}
+
 /* ─── Stash Container ─── */
 
 .crucible.actor-group .stash-container > .hint {
@@ -65,14 +72,13 @@
 }
 
 /* Fixed-width controls column: the row is a grid, not a flex row, so the
-   title zone cannot grow or shrink when a row offers fewer than 4 controls.
-   --stash-controls-width is the "left margin" the controls align to. */
+   title zone cannot grow or shrink when a row offers fewer than 5 controls. */
 .crucible.actor-group .stash-list .stash-item {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--stash-controls-width, 7rem);
+  grid-template-columns: minmax(0, 1fr) var(--stash-controls-width, 9rem);
   align-items: center;
   gap: 0.5rem;
-  padding: 0.35rem 0.5rem;
+  padding: 0.25rem 0.5rem;
   border-bottom: 1px solid var(--color-border-light-1, #333);
   transition: background 0.15s;
 }
@@ -90,9 +96,10 @@
   background: rgba(255, 255, 255, 0.05);
 }
 
-/* Icon | quantity | title. The quantity column is fixed-width so titles
-   align down the list whether or not a row is a stack. */
-.crucible.actor-group .stash-list .stash-item .stash-tooltip-zone {
+/* Icon | quantity | title, and a click opens the item. The quantity column is
+   fixed-width so titles align down the list whether or not a row is a stack. */
+.crucible.actor-group .stash-list .stash-item .stash-item-main {
+  cursor: pointer;
   display: grid;
   grid-template-columns: 32px var(--stash-qty-width, 2.25rem) minmax(0, 1fr);
   align-items: center;
@@ -118,45 +125,37 @@
   white-space: nowrap;
 }
 
+/* Name and price on one line, Crucible's tags on the next. Everything else
+   about the title comes from Crucible's own .line-item styling. */
 .crucible.actor-group .stash-list .stash-item .title {
   min-width: 0;
+}
+
+.crucible.actor-group .stash-list .stash-item .stash-title-line {
   display: flex;
   align-items: center;
-  gap: 0.4rem;
-  flex-wrap: wrap;
+  gap: 0.5rem;
+  min-width: 0;
 }
 
 .crucible.actor-group .stash-list .stash-item .title h4 {
-  margin: 0;
-  font-size: var(--font-size-13, 0.8125rem);
-  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.crucible.actor-group .stash-list .stash-item .tag {
+/* Value: "5gp (5 × 1gp)", tinted gold. The unit breakdown is spaced away from
+   the total and muted so the total reads first. */
+.crucible.actor-group .stash-list .stash-item .stash-value-tag {
   font-size: var(--font-size-11, 0.6875rem);
   padding: 0.1rem 0.35rem;
   border-radius: 3px;
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--color-text-light-highlight, #ccc);
   white-space: nowrap;
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-}
-
-/* Value tag: "5gp (5 × 1gp)". Kept lowercase (currency abbreviations read
-   better than uppercased) and tinted gold. The parenthetical unit breakdown
-   is spaced away from the total and muted so the total reads first. */
-.crucible.actor-group .stash-list .stash-item .tag.stash-value-tag {
-  text-transform: none;
-  letter-spacing: 0;
   color: var(--color-warm-1, #d4af37);
   background: rgba(212, 175, 55, 0.12);
 }
 
-.crucible.actor-group .stash-list .stash-item .tag.stash-value-tag .unit {
+.crucible.actor-group .stash-list .stash-item .stash-value-tag .unit {
   margin-left: 0.6rem;
   opacity: 0.7;
 }
@@ -203,34 +202,6 @@
   color: var(--color-warm-2, #c33);
 }
 
-/* Sell Pile toggle: a round control, hollow while holding and filled gold
-   when the entry is in the Sell Pile. */
-.crucible.actor-group .stash-list .stash-item .controls .control.stash-pile-toggle {
-  border-radius: 50%;
-  width: 1.5rem;
-  height: 1.5rem;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-}
-
-.crucible.actor-group .stash-list .stash-item .controls .control.stash-pile-toggle:hover {
-  color: var(--color-warm-1, #d4af37);
-}
-
-.crucible.actor-group .stash-list .stash-item .controls .control.stash-pile-toggle.active {
-  opacity: 1;
-  color: var(--color-warm-1, #d4af37);
-  background: rgba(212, 175, 55, 0.18);
-}
-
-/* Valueless items cannot be marked for sale. */
-.crucible.actor-group .stash-list .stash-item .controls .control.stash-pile-toggle:disabled {
-  opacity: 0.25;
-  cursor: default;
-}
-
 /* ─── Stash Type Groups ───
  * Item type is rendered once as a group heading instead of as a tag on
  * every card. Heading styling deliberately mirrors the old .tag treatment
@@ -267,69 +238,6 @@
   background: rgba(255, 255, 255, 0.08);
   color: var(--color-text-light-highlight, #ccc);
   line-height: 1.2;
-}
-
-/* Sell Pile: pinned above the type groups with a gold accent, and a header
-   total showing the combined value of everything marked for sale. */
-.crucible.actor-group .stash-group-sell .stash-group-header {
-  border-bottom-color: var(--color-warm-1, #d4af37);
-}
-
-.crucible.actor-group .stash-group-sell .stash-group-header h3 {
-  color: var(--color-warm-1, #d4af37);
-}
-
-.crucible.actor-group .stash-group-total {
-  margin-left: auto;
-  font-size: var(--font-size-12, 0.75rem);
-  font-weight: 600;
-  color: var(--color-warm-1, #d4af37);
-  white-space: nowrap;
-}
-
-/* GM-only Sell All / Undo controls in the Sell Pile header. */
-.crucible.actor-group .stash-group-header .stash-sell-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-}
-
-.crucible.actor-group .stash-group-header .stash-sell-controls .control {
-  cursor: pointer;
-  opacity: 0.6;
-  padding: 0.15rem 0.35rem;
-  border-radius: 3px;
-  transition: opacity 0.15s, background 0.15s;
-}
-
-.crucible.actor-group .stash-group-header .stash-sell-controls .control:hover {
-  opacity: 1;
-  background: rgba(255, 255, 255, 0.1);
-  color: var(--color-warm-1, #d4af37);
-}
-
-/* Sell dialog: slider + number box + live payout preview. */
-.stash-sell-dialog .stash-sell-amount {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.stash-sell-dialog .stash-sell-amount input[type="range"] {
-  flex: 1;
-  min-width: 0;
-}
-
-.stash-sell-dialog .stash-sell-amount input[type="number"] {
-  flex: 0 0 4.5rem;
-  width: 4.5rem;
-}
-
-.stash-sell-dialog .stash-sell-preview {
-  min-height: 1em;
-  margin: 0.5rem 0 0;
-  font-weight: 600;
-  color: var(--color-warm-1, #d4af37);
 }
 
 /* ─── Currency Section ─── */
@@ -517,47 +425,4 @@
 .crucible.actor-group .tab.stash .stash-scroll::-webkit-scrollbar-thumb:hover,
 .crucible.actor-group .stash-list::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.25);
-}
-
-/* ─── Stash Tooltip Fallback ───
- * Rendered when renderCard() fails for an item (e.g. missing actor context).
- * Scoped to .crucible.crucible-tooltip because the tooltip container (#tooltip)
- * lives outside the actor sheet DOM — .crucible.actor-group is not an ancestor. */
-
-.crucible.crucible-tooltip .stash-tooltip-fallback {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.5rem;
-  white-space: nowrap;
-}
-
-.crucible.crucible-tooltip .stash-tooltip-fallback img {
-  border-radius: 4px;
-  object-fit: cover;
-  flex: 0 0 auto;
-}
-
-.crucible.crucible-tooltip .stash-tooltip-fallback strong {
-  font-size: var(--font-size-14, 0.875rem);
-  font-weight: 600;
-}
-
-/* ─── Stash Tooltip Value Footer ───
- * Appended below Crucible's own item card (or the fallback) to surface the
- * per-item price and stack total, which the system card does not show. */
-
-.crucible.crucible-tooltip .stash-tooltip-value {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.75rem;
-  margin-top: 0.4rem;
-  padding-top: 0.4rem;
-  border-top: 1px solid var(--color-border-light-1, #333);
-  font-size: var(--font-size-12, 0.75rem);
-  color: var(--color-warm-1, #d4af37);
-}
-
-.crucible.crucible-tooltip .stash-tooltip-value .total {
-  font-weight: 600;
 }

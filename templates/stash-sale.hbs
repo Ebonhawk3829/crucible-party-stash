@@ -1,0 +1,34 @@
+{{!-- Everything the Sell Pile feature draws, as one partial. `part` picks the piece:
+      "undo" (currency bar), "header" (Sell Pile heading), "row" (one item's toggle).
+      See scripts/stash-sale.mjs for how to remove the feature. --}}
+{{#if (eq part "undo")}}
+  {{#if hasLastSale}}
+  <button type="button" class="control" data-stash-action="undoSale"
+     data-tooltip="{{localize "CRUCIBLE_PARTY_STASH.UndoSale"}}"
+     aria-label="{{localize "CRUCIBLE_PARTY_STASH.UndoSale"}}">
+    <i class="fa-solid fa-rotate-left"></i>
+  </button>
+  {{/if}}
+{{/if}}
+{{#if (eq part "header")}}
+  {{#if group.isSellPile}}
+  <span class="stash-group-total">{{group.totalLabel}}</span>
+  {{#if isGM}}
+  <span class="stash-sell-controls">
+    <button type="button" class="control" data-stash-action="sellAll"
+       data-tooltip="{{localize "CRUCIBLE_PARTY_STASH.SellAll"}}"
+       aria-label="{{localize "CRUCIBLE_PARTY_STASH.SellAll"}}">
+      <i class="fa-solid fa-sack-dollar"></i>
+    </button>
+  </span>
+  {{/if}}
+  {{/if}}
+{{/if}}
+{{#if (eq part "row")}}
+  <button type="button" class="control stash-pile-toggle{{#if item.sale.forSale}} active{{/if}}"
+     data-stash-action="togglePile" {{disabled (not item.sale.canToggle)}}
+     data-tooltip="{{localize item.sale.tooltip}}"
+     aria-label="{{localize item.sale.tooltip}}">
+    <i class="fa-solid fa-tag"></i>
+  </button>
+{{/if}}

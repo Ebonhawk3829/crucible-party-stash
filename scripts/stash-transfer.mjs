@@ -1,313 +1,234 @@
-/* ─── Stash Transfer Subsystem ───────────────────────────────────
- * Transfer workflows: stash→hero and hero→stash, plus the two
- * drop entry points (capturing-phase listener for V2 sheets and
- * dropActorSheetData hook for V1 compatibility).
+/* ─── Moving Things In and Out ───────────────────────────────────
+ * Items and coin moving between the stash and characters.
  *
- * The _handledStashDrops Set lives here alongside both consumers
- * so the contract between the capturing listener and the hook is
- * explicit and co-located.
+ * Every item dropped on any actor sheet passes through one Foundry hook,
+ * `dropActorSheetData`. Handling both directions there means it doesn't matter
+ * which tab, sheet or token window the drop lands on.
  * ──────────────────────────────────────────────────────────────── */
 
 import {
-  MODULE_ID,
-  _findStashEntry, _stashTransaction,
-  _isStackable, _stashEntryMatches, _stripStashFields,
+  MODULE_ID, canUseStash,
+  _stashTransaction, _stashItems, _awaitsConversion, _isPhysical, _isStackable, _canStack, _exportItem,
   _getCurrency, _addCurrency, _subtractCurrency,
   _formatCurrency, _resolveGroupMembers, _isShapedCurrency, _log
 } from "./stash-data.mjs";
-
-/* Prevent double-fire when both the capturing drop listener and
- * dropActorSheetData hook process the same stash→hero drag. */
-const _handledStashDrops = new Set();
+import { _promptQuantity, _pickRecipient } from "./stash-dialogs.mjs";
+import { _choosePile } from "./stash-sale.mjs"; // SELL PILE
 
 /**
- * Prompt the user for a quantity between 1 and max inclusive.
- *
- * NOTE: Uses document.getElementById() to retrieve the input from
- * the dialog callback. This works because DialogV2 renders into the
- * main document body. If Foundry ever moves dialogs to a detached
- * window or shadow DOM, switch to `button.form?.elements`.
- *
- * @param {string} label - i18n key for the field label
- * @param {number} max
- * @param {string} title - dialog window title
- * @param {number} [initial=1]
- * @param {string} [okLabel] - confirm button label; defaults to a generic Confirm.
- *   This dialog is shared by the stash, take, and edit-quantity flows, so the
- *   button text must reflect the caller's action rather than a hardcoded one.
- * @returns {Promise<number|null>}
+ * Take over item drops which involve a stash; leave every other drop alone.
+ * Returning false tells Foundry not to handle the drop itself, which would copy
+ * the item instead of moving it.
+ * @param {Actor} actor   the actor whose sheet was dropped on
+ * @param {Application} sheet
+ * @param {object} data   the drag data
+ * @returns {false|void}
  */
-async function _promptQuantity(label, max, title, initial = 1, okLabel) {
-  if (max <= 1) return 1;
+export function onDropActorSheetData(actor, sheet, data) {
+  if (data?.type !== "Item") return;
 
-  // Unique ID per dialog instance to find the input regardless of DOM structure
-  const qtyId = `stash-qty-${foundry.utils.randomID()}`;
-  const contentHTML = `<div class="stash-dialog-content">
-    <div class="form-group">
-      <label>${label}</label>
-      <div class="form-fields">
-        <input id="${qtyId}" type="number" name="quantity" min="1" max="${max}" value="${Math.clamp(initial, 1, max)}" autofocus>
-      </div>
-    </div>
-  </div>`;
+  // Onto a group: into its stash.
+  if (actor.type === "group") {
+    _dropIntoStash(actor, data);
+    return false;
+  }
 
-  try {
-    const qty = await foundry.applications.api.DialogV2.prompt({
-      window: { title, icon: "fa-solid fa-cubes" },
-      content: contentHTML,
-      ok: {
-        label: okLabel ?? game.i18n.localize("CRUCIBLE_PARTY_STASH.Confirm"),
-        icon: "fa-solid fa-check",
-        callback: (event, button) => {
-          const input = document.getElementById(qtyId);
-          const val = input ? Number(input.value) : null;
-          if (!val || val < 1 || val > max) return null;
-          return val;
-        }
-      },
-      rejectClose: false
-    });
-    return typeof qty === "number" ? qty : null;
-  } catch (err) {
-    console.error(`${MODULE_ID} | _promptQuantity error:`, err);
-    return null;
+  // From a group's stash onto a character.
+  const item = data.uuid ? fromUuidSync(data.uuid, { strict: false }) : null;
+  if ((item instanceof Item) && (item.parent?.type === "group") && _isPhysical(item)) {
+    _giveItem(item.parent, item.id, actor, "ItemMovedTo");
+    return false;
   }
 }
 
-/* ─── Recipient picker dialog ─── */
+/* ─── Character → stash ─── */
 
-async function _pickRecipient(choices, title, okLabel) {
-  _log("_pickRecipient: opening", { title, choices });
-  const recipId = `stash-recip-${foundry.utils.randomID()}`;
-  const contentHTML = `<div class="stash-dialog-content">
-    <div class="form-group">
-      <label>${game.i18n.localize("CRUCIBLE_PARTY_STASH.Recipient")}</label>
-      <div class="form-fields">
-        <select id="${recipId}" name="recipient">
-          ${Object.entries(choices).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}
-        </select>
-      </div>
-    </div>
-  </div>`;
-
-  try {
-    const picked = await foundry.applications.api.DialogV2.prompt({
-      window: {
-        title: title ?? game.i18n.localize("CRUCIBLE_PARTY_STASH.GiveItem"),
-        icon: "fa-solid fa-hand-holding"
-      },
-      content: contentHTML,
-      ok: {
-        label: okLabel ?? game.i18n.localize("CRUCIBLE_PARTY_STASH.Give"),
-        icon: "fa-solid fa-check",
-        callback: (event, button) => {
-          const select = document.getElementById(recipId);
-          return select?.value || null;
-        }
-      },
-      rejectClose: false
-    });
-    _log("_pickRecipient: result", picked);
-    return picked;
-  } catch (err) {
-    console.error(`${MODULE_ID} | _pickRecipient error:`, err);
-    _log("_pickRecipient: THREW — dialog never returned a value", err);
-    return null;
-  }
-}
-
-/* ─── Pile picker dialog ───
- * Asked only when a saleable deposit matches an item that already exists in
- * BOTH piles, so the incoming stack joins the right one rather than merging
- * silently. Two buttons rather than a dropdown: the choice is binary.
- * @returns {Promise<boolean|null>} true = Sell Pile, false = keep, null = cancelled
+/**
+ * Why an item may not go into a stash, as a message for the user, or null.
+ * @param {Item} item
+ * @returns {string|null}
  */
-async function _promptPile(title) {
+function _depositRefusal(item) {
+  const refuse = key => game.i18n.format(`CRUCIBLE_PARTY_STASH.${key}`, { name: item.name });
+  if (!_isPhysical(item)) return refuse("RefusePhysical");
+  if (!(item.parent instanceof Actor)) return null;
+  if (item.system.equipped) return refuse("RefuseEquipped");
+  // A hero who has invested in a cursed item can't part with it. Crucible itself
+  // only stops them turning the investment off, which the GM can still do.
+  if (item.system.isCursed && item.system.invested) return refuse("RefuseCursed");
+  return null;
+}
+
+async function _dropIntoStash(groupActor, data) {
+  let item;
   try {
-    const picked = await foundry.applications.api.DialogV2.wait({
-      window: {
-        title: title ?? game.i18n.localize("CRUCIBLE_PARTY_STASH.PileTitle"),
-        icon: "fa-solid fa-tag"
-      },
-      content: `<div class="stash-dialog-content"><p>${game.i18n.localize("CRUCIBLE_PARTY_STASH.PilePrompt")}</p></div>`,
-      buttons: [
-        {
-          type: "button",
-          action: "sell",
-          label: game.i18n.localize("CRUCIBLE_PARTY_STASH.PileSell"),
-          icon: "fa-solid fa-sack-dollar",
-          callback: () => "sell"
-        },
-        {
-          type: "button",
-          action: "keep",
-          label: game.i18n.localize("CRUCIBLE_PARTY_STASH.PileKeep"),
-          icon: "fa-solid fa-box",
-          callback: () => "keep"
-        }
-      ],
-      rejectClose: false
-    });
-    if (picked === "sell") return true;
-    if (picked === "keep") return false;
-    return null;
+    item = await Item.implementation.fromDropData(data);
+    if (item) await _depositItem(groupActor, item);
   } catch (err) {
-    console.error(`${MODULE_ID} | _promptPile error:`, err);
-    return null;
+    if ((item?.parent instanceof Actor) && !item.parent.items.has(item.id)) {
+      ui.notifications.warn("CRUCIBLE_PARTY_STASH.ItemGone", { localize: true });
+      return;
+    }
+    console.error(`${MODULE_ID} | Adding an item to the stash failed`, err);
+    ui.notifications.error("CRUCIBLE_PARTY_STASH.DepositFailed", { localize: true });
   }
 }
 
-/* ─── Transfer: stash → character ───
+/**
+ * Put an item into a stash. An item that belongs to an actor is moved; one from
+ * the sidebar, a compendium or a loot link is copied.
  * @param {Actor} groupActor
- * @param {string} stashId
- * @param {Actor} targetActor
- * @param {number} [quantity] - optional quantity to take; omitted = full entry
- * @returns {Promise<string|null>} item name on success
+ * @param {Item} item
  */
+export async function _depositItem(groupActor, item) {
+  if (item.parent?.uuid === groupActor.uuid) return;
+  const warn = (key, args = {}) => ui.notifications.warn(game.i18n.format(`CRUCIBLE_PARTY_STASH.${key}`, args));
+  const full = () => warn("StashFull", { capacity: game.settings.get(MODULE_ID, "stashCapacity") });
 
-async function _transferFromStash(groupActor, stashId, targetActor, quantity) {
-  return _stashTransaction(groupActor, async tx => {
-    const entry = tx.get(stashId);
-    if (!entry) return null;
-    _log("_transferFromStash", {
-      entry: entry.name,
-      target: targetActor.name,
-      targetOwner: targetActor.testUserPermission(game.user, "OWNER"),
-      quantity
-    });
+  if (!canUseStash()) return warn("NoStashAccess");
+  if (_awaitsConversion(groupActor)) return warn("AwaitingConversion");
+  const refusal = _depositRefusal(item);
+  if (refusal) return ui.notifications.warn(refusal);
 
-    const entryQty = entry.system?.quantity ?? 1;
-    const takeQty = (quantity !== undefined) ? Math.min(quantity, entryQty) : entryQty;
-    if (takeQty <= 0) return null;
+  const owner = (item.parent instanceof Actor) && !item.pack ? item.parent : null;
+  if (owner && !owner.isOwner) return warn("NotYours", { name: item.name, actor: owner.name });
 
-    const itemData = foundry.utils.deepClone(entry);
-    _stripStashFields(itemData);
-    if (!_isStackable(entry)) {
-      itemData.system.quantity = 1; // Safety clamp: Crucible enforces qty ≤ 1 for non-stackable items
-    } else {
-      itemData.system.quantity = takeQty;
-    }
-
-    // If stackable, try to merge into an existing matching item on the target actor
-    let created;
-    if (_isStackable(entry)) {
-      const existingItem = targetActor.items.find(i => _stashEntryMatches(i.toObject(), itemData));
-      if (existingItem) {
-        const existingQty = foundry.utils.getProperty(existingItem, "system.quantity") ?? 1;
-        await existingItem.update({ "system.quantity": existingQty + takeQty });
-        created = [existingItem];
-      }
-    }
-
-    if (!created) {
-      created = await targetActor.createEmbeddedDocuments("Item", [itemData]);
-    }
-    if (!created.length) return null;
-
-    // Zero remaining removes the entry.
-    tx.setQuantity(stashId, entryQty - takeQty);
-
-    return entry.name;
-  });
-}
-
-/* ─── Initiate transfer with quantity prompt ───
- * Reads the stash entry, prompts for quantity if stackable,
- * then delegates to _transferFromStash. All user-facing dialogs
- * happen outside the lock.
- */
-
-async function _initiateTransferToActor(groupActor, stashId, targetActor, { mode = "give" } = {}) {
-  // Read outside lock for dialog — entry snapshot may be stale, validated inside lock
-  const entry = _findStashEntry(groupActor, stashId);
-  _log("_initiateTransferToActor", {
-    stashId,
-    found: !!entry,
-    target: targetActor?.name,
-    targetOwner: targetActor?.testUserPermission(game.user, "OWNER"),
-    mode
-  });
-  if (!entry) return null;
-
-  // "give" = GM handing out; "take" = player helping themselves. Same transfer
-  // underneath, but the language should reflect who is acting.
-  const isTake = mode === "take";
-  const qtyTitleKey = isTake ? "TakeQuantity" : "GiveItem";
-  const okLabelKey = isTake ? "Take" : "Give";
-
-  const entryQty = entry.system?.quantity ?? 1;
-  const stackable = _isStackable(entry);
-  let chosenQty = stackable ? entryQty : 1;
-  if (stackable && entryQty > 1) {
-    chosenQty = await _promptQuantity(
-      game.i18n.localize("CRUCIBLE_PARTY_STASH.TakeQuantity"),
-      entryQty,
-      game.i18n.localize(`CRUCIBLE_PARTY_STASH.${qtyTitleKey}`),
-      entryQty,
-      game.i18n.localize(`CRUCIBLE_PARTY_STASH.${okLabelKey}`)
-    );
-    if (!chosenQty) return null;
+  // Fail early if it can't fit, before asking anything.
+  const capacity = game.settings.get(MODULE_ID, "stashCapacity");
+  if (capacity && (_stashItems(groupActor).length >= capacity)) {
+    const probe = _exportItem(item, 1);
+    if (!_stashItems(groupActor).some(i => _canStack({ ...i.toObject(), flags: {} }, { ...probe, flags: {} }))) return full();
   }
 
-  return _transferFromStash(groupActor, stashId, targetActor, chosenQty);
+  // Everything that needs an answer happens before the stash is locked.
+  let quantity = _isStackable(item) ? item.system.quantity : 1;
+  if (owner) {
+    if (quantity > 1) {
+      quantity = await _promptQuantity(
+        game.i18n.localize("CRUCIBLE_PARTY_STASH.StashQuantity"),
+        quantity,
+        game.i18n.localize("CRUCIBLE_PARTY_STASH.MoveToStash"),
+        1,
+        game.i18n.localize("CRUCIBLE_PARTY_STASH.Move")
+      );
+      if (!quantity) return;
+    }
+    else if (game.settings.get(MODULE_ID, "confirmTransfer")) {
+      const { escapeHTML } = foundry.utils;
+      const confirmed = await foundry.applications.api.DialogV2.confirm({
+        window: { title: game.i18n.localize("CRUCIBLE_PARTY_STASH.MoveToStash") },
+        content: `<p>${game.i18n.format("CRUCIBLE_PARTY_STASH.MoveConfirm", { name: escapeHTML(item.name), actor: escapeHTML(owner.name) })}</p>`,
+        yes: { label: game.i18n.localize("CRUCIBLE_PARTY_STASH.Move"), icon: "fa-solid fa-box-open" },
+        no: { label: game.i18n.localize("CRUCIBLE_PARTY_STASH.Cancel"), icon: "fa-solid fa-ban" },
+        rejectClose: false
+      });
+      if (!confirmed) return;
+    }
+  }
+
+  let data = _exportItem(item, quantity);
+  data = await _choosePile(groupActor, item, data); // SELL PILE
+  if (!data) return;
+
+  const result = await _stashTransaction(groupActor, tx => {
+    // Things may have changed while the dialogs were open.
+    if (owner) {
+      if (!owner.items.has(item.id)) return void warn("SourceChanged");
+      const refusal = _depositRefusal(item);
+      if (refusal) return void ui.notifications.warn(refusal);
+      if (item.system.quantity < quantity) return void warn("InsufficientQuantity", { available: item.system.quantity });
+    }
+    const deposited = tx.deposit(data);
+    if (!deposited) return void full();
+    if (owner) tx.alsoApply(_takeOperations(item, quantity));
+    return deposited;
+  });
+  if (!result) return;
+
+  ui.notifications.info(result.merged
+    ? game.i18n.format("CRUCIBLE_PARTY_STASH.MergedWithStash", { name: item.name, quantity: result.data.system.quantity })
+    : game.i18n.format("CRUCIBLE_PARTY_STASH.ItemAdded", { name: item.name }));
 }
 
-/* ─── Stash → character (V1 dropActorSheetData hook) ───
- * Hook registration is in main.mjs; this is the pure handler. */
+/** The operations which take some of an item away from the actor who has it. */
+function _takeOperations(item, quantity) {
+  const remaining = item.system.quantity - quantity;
+  return item.parent.defineBatchOperations({}, {
+    updateItems: remaining > 0 ? [{ _id: item.id, "system.quantity": remaining }] : [],
+    deleteItems: remaining > 0 ? [] : [item.id],
+    // Effects of an item left lying on the battlefield end when it is picked up.
+    deleteEffects: item.system.dropped ? Array.from(item.system.deployedEffects?.() ?? [], e => e.id) : []
+  });
+}
 
-export async function onDropActorSheetData(targetActor, sheet, data) {
-  if (!data?.fromStash || data.groupActorId === targetActor.id) return;
-  if (_handledStashDrops.has(data.stashId)) return;
-  const groupActor = game.actors.get(data.groupActorId);
-  if (!groupActor) return;
+/* ─── Stash → character ─── */
+
+/**
+ * Move a stash item to a character, asking how many if it is a stack, and tell
+ * the user how it went.
+ * @param {Actor} groupActor
+ * @param {string} id        the stash item
+ * @param {Actor} target
+ * @param {string} doneKey   message to show on success
+ */
+export async function _giveItem(groupActor, id, target, doneKey) {
+  const item = groupActor.items.get(id);
+  if (!item) return;
+  if (!target.isOwner || !groupActor.isOwner) {
+    ui.notifications.warn(game.i18n.format("CRUCIBLE_PARTY_STASH.GiveFailed", { target: target.name }));
+    return;
+  }
+  if (_awaitsConversion(groupActor)) {
+    ui.notifications.warn("CRUCIBLE_PARTY_STASH.AwaitingConversion", { localize: true });
+    return;
+  }
+
+  // A GM hands things out ("give"); a player helps themselves ("take").
+  const isGM = game.user.isGM;
+  let quantity = item.system.quantity;
+  if (_isStackable(item) && (quantity > 1)) {
+    quantity = await _promptQuantity(
+      game.i18n.localize("CRUCIBLE_PARTY_STASH.TakeQuantity"),
+      quantity,
+      game.i18n.localize(`CRUCIBLE_PARTY_STASH.${isGM ? "GiveItem" : "TakeQuantity"}`),
+      quantity,
+      game.i18n.localize(`CRUCIBLE_PARTY_STASH.${isGM ? "Give" : "Take"}`)
+    );
+    if (!quantity) return;
+  }
 
   try {
-    const name = await _initiateTransferToActor(groupActor, data.stashId, targetActor);
-    if (name) ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.ItemMovedTo", { name, target: targetActor.name }));
+    const name = await _transferFromStash(groupActor, id, target, quantity);
+    if (name) ui.notifications.info(game.i18n.format(`CRUCIBLE_PARTY_STASH.${doneKey}`, { name, target: target.name }));
+    else ui.notifications.warn("CRUCIBLE_PARTY_STASH.SourceChanged", { localize: true });
   } catch (err) {
-    // Without this the rejection is unhandled and the drop appears to do
-    // nothing — most often when the user lacks OWNER on the target actor.
-    console.error(`${MODULE_ID} | Stash drop to ${targetActor.name} failed`, err);
-    ui.notifications.error(game.i18n.format("CRUCIBLE_PARTY_STASH.GiveFailed", { target: targetActor.name }));
+    if (!groupActor.items.has(id)) {
+      ui.notifications.warn("CRUCIBLE_PARTY_STASH.ItemGone", { localize: true });
+      return;
+    }
+    console.error(`${MODULE_ID} | Moving an item to ${target.name} failed`, err);
+    ui.notifications.error(game.i18n.format("CRUCIBLE_PARTY_STASH.MoveFailed", { target: target.name }));
   }
 }
 
-/* ─── Stash → V2 hero sheet (direct drop interception) ─── */
+/**
+ * @returns {Promise<string|null>} the item's name, or null if it is gone
+ */
+function _transferFromStash(groupActor, id, target, quantity) {
+  return _stashTransaction(groupActor, tx => {
+    const item = groupActor.items.get(id);
+    if (!item) return null;
+    quantity = Math.min(quantity, item.system.quantity);
+    const data = _exportItem(item, quantity);
 
-export function _setupHeroDropInterception(app, element) {
-  if (element.dataset.stashDropReady) return;
-  element.dataset.stashDropReady = "1";
-
-  // Capturing-phase listener intercepts stash drops before the sheet's own handler.
-  // It's unclear whether dropActorSheetData would fire reliably for stash drops
-  // originating from plain DOM elements (non-ApplicationV2), so we intercept here
-  // as a guarantee. If dropActorSheetData is confirmed to work in all cases, this
-  // interception and its call sites can be removed in favor of that hook alone.
-
-  element.addEventListener("drop", async (ev) => {
-    let data;
-    try { data = JSON.parse(ev.dataTransfer.getData("text/plain")); } catch { return; }
-    if (!data?.fromStash || data.groupActorId === app.actor?.id) return;
-
-    ev.preventDefault();
-    ev.stopPropagation();
-
-    // Prevent dropActorSheetData from also processing this drop.
-    try {
-      _handledStashDrops.add(data.stashId);
-      const groupActor = game.actors.get(data.groupActorId);
-      if (!groupActor) return;
-      try {
-        const name = await _initiateTransferToActor(groupActor, data.stashId, app.actor);
-        if (name) ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.ItemMovedTo", { name, target: app.actor.name }));
-      } catch (err) {
-        console.error(`${MODULE_ID} | Stash drop to ${app.actor.name} failed`, err);
-        ui.notifications.error(game.i18n.format("CRUCIBLE_PARTY_STASH.GiveFailed", { target: app.actor.name }));
-      }
-    } finally {
-      _handledStashDrops.delete(data.stashId);
-    }
-  }, true);
+    // Join a stack the character is carrying (not one they have equipped).
+    const stack = target.items.find(i => (i.type === data.type) && i.isStackable() && _canStack(i.toObject(), data));
+    tx.alsoApply(target.defineBatchOperations({}, stack
+      ? { updateItems: [{ _id: stack.id, "system.quantity": stack.system.quantity + quantity }] }
+      : { createItems: { changes: [data], options: { keepId: true } } }));
+    tx.setQuantity(id, item.system.quantity - quantity);
+    return item.name;
+  });
 }
 
 /* ─── Currency: denomination input dialog ───
@@ -1014,5 +935,4 @@ async function _exchangeCurrencyDialog(denominations, pool) {
   }
 }
 
-/* Re-export for stash-ui.mjs (the Give button uses these) */
-export { _promptQuantity, _pickRecipient, _promptPile, _initiateTransferToActor, _takeCurrency, _splitCurrency, _depositCurrency, _createCurrency, _exchangeCurrency };
+export { _takeCurrency, _splitCurrency, _depositCurrency, _createCurrency, _exchangeCurrency };

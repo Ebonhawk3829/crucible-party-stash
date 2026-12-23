@@ -13,7 +13,7 @@
         <span class="stash-currency-amount">{{formatCurrency pool}}</span>
       {{/if}}
     </div>
-    {{#if isEditable}}
+    {{#if canChangeStash}}
     <div class="controls">
       <button type="button" class="control" data-stash-action="currencyDeposit"
          data-tooltip="{{localize "CRUCIBLE_PARTY_STASH.DepositCurrencyTitle"}}"
@@ -43,106 +43,85 @@
          aria-label="{{localize "CRUCIBLE_PARTY_STASH.SplitCurrencyTitle"}}">
         <i class="fa-solid fa-coins"></i>
       </button>
-      {{#if hasLastSale}}
-      <button type="button" class="control" data-stash-action="undoSale"
-         data-tooltip="{{localize "CRUCIBLE_PARTY_STASH.UndoSale"}}"
-         aria-label="{{localize "CRUCIBLE_PARTY_STASH.UndoSale"}}">
-        <i class="fa-solid fa-rotate-left"></i>
-      </button>
-      {{/if}}
+      {{!-- SELL PILE --}}{{> "modules/crucible-party-stash/templates/stash-sale.hbs" part="undo"}}
       {{/if}}
     </div>
     {{/if}}
   </div>
   <div class="stash-scroll scrollable">
+    {{#if awaitingConversion}}
+    <div class="stash-empty">
+      <p><i class="fa-solid fa-hourglass-half"></i> {{localize "CRUCIBLE_PARTY_STASH.AwaitingConversion"}}</p>
+      {{#if isGM}}<p class="hint">{{localize "CRUCIBLE_PARTY_STASH.AwaitingConversionGM"}}</p>{{/if}}
+    </div>
+    {{/if}}
+    {{#if unconverted}}
+    <p class="stash-notice"><i class="fa-solid fa-triangle-exclamation"></i> {{localize "CRUCIBLE_PARTY_STASH.Unconverted" count=unconverted}}</p>
+    {{/if}}
     {{#if isEmpty}}
     <div class="stash-empty">
       <p><i class="fa-solid fa-box-open"></i> {{localize "CRUCIBLE_PARTY_STASH.StashEmpty"}}</p>
       <p class="hint">{{localize "CRUCIBLE_PARTY_STASH.DragHint"}}</p>
     </div>
-    {{else}}
+    {{else if groups.length}}
     <div class="stash-container">
       <p class="hint">{{localize "CRUCIBLE_PARTY_STASH.DragHintStash"}}</p>
       <div class="stash-groups">
-        {{#each groups}}
-        <section class="stash-group{{#if this.isSellPile}} stash-group-sell{{/if}}" data-stash-type="{{this.key}}">
+        {{#each groups as |group|}}
+        <section class="stash-group{{#if group.isSellPile}} stash-group-sell{{/if}}" data-stash-type="{{group.key}}">
           <header class="stash-group-header">
-            <h3>{{this.label}}</h3>
-            <span class="stash-group-count">{{this.items.length}}</span>
-            {{#if this.totalLabel}}<span class="stash-group-total">{{this.totalLabel}}</span>{{/if}}
-            {{#if this.isSellPile}}
-              {{#if ../isGM}}
-              <span class="stash-sell-controls">
-                <button type="button" class="control" data-stash-action="sellAll"
-                   data-tooltip="{{localize "CRUCIBLE_PARTY_STASH.SellAll"}}"
-                   aria-label="{{localize "CRUCIBLE_PARTY_STASH.SellAll"}}">
-                  <i class="fa-solid fa-sack-dollar"></i>
-                </button>
-              </span>
-              {{/if}}
-            {{/if}}
+            <h3>{{group.label}}</h3>
+            <span class="stash-group-count">{{group.items.length}}</span>
+            {{!-- SELL PILE --}}{{> "modules/crucible-party-stash/templates/stash-sale.hbs" part="header" group=group isGM=../isGM}}
           </header>
-          <ol class="items-list stash-list scrollable {{#unless ../isEditable}}no-controls{{/unless}}">
-            {{#each this.items}}
-            <li class="stash-item line-item" data-stash-id="{{this._stashId}}" draggable="true">
-              <div class="stash-tooltip-zone">
-                <img class="icon" src="{{this.img}}" alt="{{this.name}}" width="32" height="32">
-                <span class="qty" aria-label="{{localize "CRUCIBLE_PARTY_STASH.Quantity"}}: {{this.value.qty}}">{{#if this.value.showQty}}×{{this.value.qty}}{{/if}}</span>
+          <ol class="items-list stash-list{{#unless ../canChangeStash}} no-controls{{/unless}}" data-tooltip-direction="LEFT">
+            {{#each group.items as |item|}}
+            <li class="stash-item line-item draggable" data-crucible-tooltip="equipment" data-item-id="{{item.id}}" data-uuid="{{item.uuid}}">
+              <div class="stash-item-main" data-stash-action="open">
+                <img class="icon" src="{{item.img}}" alt="{{item.name}}" width="32" height="32">
+                <span class="qty" aria-label="{{localize "CRUCIBLE_PARTY_STASH.Quantity"}}: {{item.value.qty}}">{{#if item.value.showQty}}×{{item.value.qty}}{{/if}}</span>
                 <div class="title">
-                  <h4>{{this.name}}</h4>
-                  {{#if this.value.unit}}
-                    <span class="tag stash-value-tag">
-                      {{this.value.totalLabel}}
-                      {{#if this.value.showQty}}<span class="unit">({{this.value.qty}} × {{this.value.unitLabel}})</span>{{/if}}
+                  <div class="stash-title-line">
+                    <h4>{{item.name}}</h4>
+                    {{#if item.value.unit}}
+                    <span class="stash-value-tag">
+                      {{item.value.totalLabel}}
+                      {{#if item.value.showQty}}<span class="unit">({{item.value.qty}} × {{item.value.unitLabel}})</span>{{/if}}
                     </span>
-                  {{/if}}
+                    {{/if}}
+                  </div>
+                  {{crucibleTags item.tags}}
                 </div>
               </div>
-              {{#if ../../isEditable}}
+              {{#if ../../canChangeStash}}
               <div class="controls">
-                {{#if ../../isGM}}
-                {{#if this.isStackable}}
-                <button type="button" class="control" data-stash-action="editQty" data-stash-id="{{this._stashId}}"
+                {{!-- A control a row can't offer leaves an empty slot, so the
+                      column is the same width on every row. --}}
+                {{#if item.isStackable}}
+                <button type="button" class="control" data-stash-action="editQty"
                    data-tooltip="{{localize "CRUCIBLE_PARTY_STASH.EditQuantityTitle"}}"
                    aria-label="{{localize "CRUCIBLE_PARTY_STASH.EditQuantityTitle"}}">
-                  <i class="fa-solid fa-pen"></i>
+                  <i class="fa-solid fa-layer-group"></i>
                 </button>
                 {{else}}
-                {{!-- Inert placeholder: keeps the controls column 4 slots wide on
-                      every row so the title zone never changes width. --}}
                 <span class="control placeholder" aria-hidden="true"></span>
                 {{/if}}
-                {{else}}
-                {{!-- Inert placeholder: quantity editing is GM-only. --}}
-                <span class="control placeholder" aria-hidden="true"></span>
-                {{/if}}
+                <button type="button" class="control" data-stash-action="open"
+                   data-tooltip="{{localize "ITEM.ACTIONS.Edit"}}"
+                   aria-label="{{localize "ITEM.ACTIONS.Edit"}}">
+                  <i class="fa-solid fa-edit"></i>
+                </button>
                 {{#if ../../canGive}}
-                <button type="button" class="control" data-stash-action="give" data-stash-id="{{this._stashId}}"
-                   data-tooltip="{{../../giveActionLabel}}"
-                   aria-label="{{../../giveActionLabel}}">
+                <button type="button" class="control" data-stash-action="give"
+                   data-tooltip="{{localize ../../giveActionLabel}}"
+                   aria-label="{{localize ../../giveActionLabel}}">
                   <i class="{{../../giveActionIcon}}"></i>
                 </button>
                 {{else}}
-                {{!-- Inert placeholder: no party member is writable by this user. --}}
                 <span class="control placeholder" aria-hidden="true"></span>
                 {{/if}}
-                {{#if this.canTogglePile}}
-                <button type="button" class="control stash-pile-toggle{{#if this.isForSale}} active{{/if}}"
-                   data-stash-action="togglePile" data-stash-id="{{this._stashId}}"
-                   data-tooltip="{{this.pileTooltip}}"
-                   aria-label="{{this.pileTooltip}}">
-                  <i class="fa-solid fa-tag"></i>
-                </button>
-                {{else}}
-                {{!-- Valueless items cannot be marked for sale; keep the slot so
-                      the controls column stays aligned. --}}
-                <button type="button" class="control stash-pile-toggle" disabled
-                   data-tooltip="{{this.pileTooltip}}"
-                   aria-label="{{this.pileTooltip}}">
-                  <i class="fa-solid fa-tag"></i>
-                </button>
-                {{/if}}
-                <button type="button" class="control" data-stash-action="remove" data-stash-id="{{this._stashId}}"
+                {{!-- SELL PILE --}}{{> "modules/crucible-party-stash/templates/stash-sale.hbs" part="row" item=item}}
+                <button type="button" class="control" data-stash-action="remove"
                    data-tooltip="{{localize "CRUCIBLE_PARTY_STASH.RemoveFromStash"}}"
                    aria-label="{{localize "CRUCIBLE_PARTY_STASH.RemoveFromStash"}}">
                   <i class="fa-solid fa-trash"></i>

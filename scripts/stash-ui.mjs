@@ -1,784 +1,193 @@
 /* ─── Stash UI ───────────────────────────────────────────────────
- * DOM construction, event wiring, and tab injection for the
- * CrucibleGroupActorSheet. This is the only module that touches
- * the DOM for the group sheet.
+ * What the Shared Stash tab shows, and what its buttons do.
  *
- * Imported by the entry point (main.mjs) for hook registration.
+ * Rows carry the same attributes as Crucible's own inventory rows, so hover
+ * cards, tag tooltips and dragging are the system's, not ours.
  * ──────────────────────────────────────────────────────────────── */
 
 import {
   MODULE_ID,
-  _readStash, _findStashEntry, _stashTransaction, _checkStashCapacity,
-  _isStackable, _sameStackItem, _isForSale, _isSaleable,
-  _readLastSale, _sellPile, _undoLastSale,
+  _stashItems, _stashTransaction, _awaitsConversion, _isStackable,
   _getCurrency, _formatCurrency, _isShapedCurrency, _resolveGroupMembers, _log,
-  _itemValueInfo, _baseItemName
+  _itemValueInfo
 } from "./stash-data.mjs";
+import { _oldEntries } from "./stash-convert.mjs";
+import { _promptQuantity, _pickRecipient } from "./stash-dialogs.mjs";
 import {
-  _promptQuantity, _pickRecipient, _promptPile, _initiateTransferToActor,
-  _takeCurrency, _splitCurrency, _depositCurrency, _createCurrency, _exchangeCurrency
+  _giveItem, _takeCurrency, _splitCurrency, _depositCurrency, _createCurrency, _exchangeCurrency
 } from "./stash-transfer.mjs";
+import { SALE_ACTIONS, TEMPLATE_SALE, _hasLastSale, _saleRowContext, _splitSalePile } from "./stash-sale.mjs"; // SELL PILE
 
 export const TEMPLATE_STASH = `modules/${MODULE_ID}/templates/stash-panel.hbs`;
 
+/* Every template the panel needs. */
+export const STASH_TEMPLATES = [TEMPLATE_STASH, TEMPLATE_SALE]; // SELL PILE
+
 /* ─── Item type grouping ───
- * The item type is shown once as a group heading rather than as a tag on
- * every card. Only types that count as *inventory* produce a heading —
- * see _isInventoryType below.
- *
- * Order: the first five are Crucible's own verified sort order from
- * BaseActorSheet#preparePhysicalItem:
- *   {weapon: 1, armor: 2, accessory: 3, tool: 4, consumable: 5}
- * Then the physical-but-non-equippable types, then Foundry's "base"
- * fallback. Crucible defines no order for those three, so their placement
- * here is our convention, not the system's.
- *
- * Note: "treasure" is NOT an item type — it is a loot *category*
- * (SYSTEM.ITEM.LOOT_CATEGORIES: treasure / ingredient / other).
+ * The item type is shown once as a group heading rather than on every row.
+ * The first five are in Crucible's own inventory order; it defines no order for
+ * the other two, so their place here is our convention.
  */
-const TYPE_GROUP_ORDER = [
-  "weapon", "armor", "accessory", "tool", "consumable",
-  "loot", "schematic",
-  "base"
-];
+const TYPE_ORDER = ["weapon", "armor", "accessory", "tool", "consumable", "loot", "schematic"];
 
-/** Foundry's fallback Item type; Crucible routes it to the backpack section. */
-const BASE_TYPE = "base";
+/** Group rows by item type. Only types with something in them get a heading. */
+function _groupRows(rows) {
+  const rank = type => (TYPE_ORDER.indexOf(type) + 1) || Infinity;
+  return Object.entries(Object.groupBy(rows, r => r.type))
+    .map(([type, items]) => ({ key: type, label: game.i18n.localize(CONFIG.Item.typeLabels[type] ?? type), items }))
+    .sort((a, b) => (rank(a.key) - rank(b.key)) || a.label.localeCompare(b.label));
+}
 
-/**
- * Whether an item type belongs on an actor's Inventory tab — i.e. whether
- * it is a physical object rather than a character option.
- *
- * Crucible's own rule (BaseActorSheet#prepareItems) is:
- *   category = PHYSICAL_ITEM_TYPES.has(type) ? "physical" : type
- * with "physical" and "base" both landing in the inventory sections, while
- * talent / spell / ancestry / archetype / background / taxonomy go to their
- * own tabs. We mirror that exactly.
- *
- * @param {string} type
- * @returns {boolean}
- */
-function _isInventoryType(type) {
-  const physical = SYSTEM?.ITEM?.PHYSICAL_ITEM_TYPES;
-  if (physical instanceof Set) return physical.has(type) || (type === BASE_TYPE);
-  // Constant unavailable (system version drift) — fall back to the
-  // hardcoded list so grouping still works rather than emptying the panel.
-  return TYPE_GROUP_ORDER.includes(type);
+/** Name A→Z, then value high→low, so the best of a cluster of same-named items reads first. */
+function _compareRows(a, b) {
+  return a.name.localeCompare(b.name) || (b.value.unit - a.value.unit);
 }
 
 /**
- * Bucket stash entries by item type, in a stable display order.
- * Only types with at least one entry produce a group. Non-inventory types
- * (talents, spells, ancestries…) are collected into a trailing "Other"
- * group so nothing is ever silently hidden.
- *
- * Entries flagged for sale are pulled out of their type groups into a single
- * "Sell Pile" group pinned at the end, whose header carries the summed value
- * of everything in it.
- * @param {object[]} items  localized stash entries
- * @returns {Array<{key: string, label: string, items: object[]}>}
- */
-function _groupStashItems(items) {
-  const buckets = new Map();
-  let other = null;
-  const sellPile = {
-    key: "sellPile",
-    label: game.i18n.localize("CRUCIBLE_PARTY_STASH.SellPile"),
-    items: [],
-    isSellPile: true
-  };
-  for (const item of items) {
-    if (item.isForSale) {
-      sellPile.items.push(item);
-      continue;
-    }
-    const key = item.type ?? "unknown";
-    if (!_isInventoryType(key)) {
-      other ??= {
-        key: "other",
-        label: game.i18n.localize("CRUCIBLE_PARTY_STASH.GroupOther"),
-        items: []
-      };
-      other.items.push(item);
-      continue;
-    }
-    if (!buckets.has(key)) buckets.set(key, { key, label: item.typeLabel, items: [] });
-    buckets.get(key).items.push(item);
-  }
-  const known = [];
-  const rest = [];
-  for (const group of buckets.values()) {
-    group.items.sort(_compareStashItems);
-    (TYPE_GROUP_ORDER.includes(group.key) ? known : rest).push(group);
-  }
-  known.sort((a, b) => TYPE_GROUP_ORDER.indexOf(a.key) - TYPE_GROUP_ORDER.indexOf(b.key));
-  rest.sort((a, b) => a.label.localeCompare(b.label));
-  if (other) {
-    other.items.sort(_compareStashItems);
-    rest.push(other);
-  }
-  const groups = [...known, ...rest];
-  if (sellPile.items.length) {
-    sellPile.items.sort(_compareStashItems);
-    sellPile.total = sellPile.items.reduce((sum, i) => sum + (i.value?.total ?? 0), 0);
-    sellPile.totalLabel = _formatCurrency(sellPile.total);
-    groups.push(sellPile);
-  }
-  return groups;
-}
-
-/**
- * Order items within a type group: base name A→Z, then unit value high→low.
- *
- * Sorting by base name (stripping Crucible's "(2) " stack prefix) keeps
- * identical items adjacent so their values can be compared at a glance;
- * ordering those by value puts the best of a cluster first. Array#sort is
- * stable, so fully-equal entries keep their stash insertion order.
- * @param {object} a  localized stash entry
- * @param {object} b  localized stash entry
- * @returns {number}
- */
-function _compareStashItems(a, b) {
-  const byName = _baseItemName(a.name).localeCompare(_baseItemName(b.name));
-  if (byName !== 0) return byName;
-  return (b.value?.unit ?? 0) - (a.value?.unit ?? 0);
-}
-
-/**
- * Whether the acting user can write to at least one party member.
- * Giving an item creates an Item on the *recipient*, so it is gated on
- * ownership of the recipient — not on ownership of the group actor.
- * GMs pass implicitly (they hold OWNER on everything).
- * @param {Actor} groupActor
- * @returns {boolean}
+ * Whether the acting user can hand items to at least one party member. That
+ * creates an Item on the recipient, so owning the group alone isn't enough.
  */
 function _canGiveToAnyone(groupActor) {
-  const members = _resolveGroupMembers(groupActor);
-  const writable = members.filter(a => a.testUserPermission(game.user, "OWNER"));
-  _log("_canGiveToAnyone", {
-    memberCount: members.length,
-    writableCount: writable.length,
-    writable: writable.map(a => a.name)
-  });
-  return writable.length > 0;
+  return _resolveGroupMembers(groupActor).some(a => a.isOwner);
+}
+
+function _prepareRow(item) {
+  const value = _itemValueInfo(item);
+  const tags = item.getTags();
+  // Nothing in a stash is equipped; saying so on every row is just noise.
+  if (!item.system.equipped) delete tags.equipped;
+  return {
+    id: item.id, uuid: item.uuid, name: item.name, img: item.img, type: item.type,
+    tags, value,
+    isStackable: _isStackable(item),
+    sale: _saleRowContext(item, value) // SELL PILE
+  };
 }
 
 /* ─── Build the stash panel context ───
  * The stash is a native template part of the group sheet (see main.mjs), so
- * Foundry renders templates/stash-panel.hbs itself. This builds the context
- * Crucible's own group-sheet context is merged with. */
-
-function _prepareStashContext(groupActor, isEditable) {
-  const items = _readStash(groupActor);
-  const localized = items.map(item => {
-    const value = _itemValueInfo(item);
-    return {
-      ...item,
-      typeLabel: CONFIG.Item.typeLabels?.[item.type]
-        ? game.i18n.localize(CONFIG.Item.typeLabels[item.type])
-        : item.type,
-      isStackable: _isStackable(item),
-      isForSale: _isForSale(item),
-      // Valueless items cannot be marked for sale, but one already in the pile
-      // (e.g. it lost its value to a resync) must still be movable back out.
-      canTogglePile: value.total > 0 || _isForSale(item),
-      pileTooltip: _isForSale(item)
-        ? game.i18n.localize("CRUCIBLE_PARTY_STASH.MoveOutOfSellPile")
-        : (value.total > 0
-            ? game.i18n.localize("CRUCIBLE_PARTY_STASH.MoveToSellPile")
-            : game.i18n.localize("CRUCIBLE_PARTY_STASH.NoSaleValue")),
-      value
-    };
-  });
-  const groups = _groupStashItems(localized);
-  _log("_prepareStashContext", {
-    isEditable,
-    itemCount: items.length,
-    physicalTypes: SYSTEM?.ITEM?.PHYSICAL_ITEM_TYPES
-      ? Array.from(SYSTEM.ITEM.PHYSICAL_ITEM_TYPES)
-      : "UNAVAILABLE — using fallback list",
-    groups: groups.map(g => ({ key: g.key, label: g.label, count: g.items.length }))
-  });
+ * Foundry renders templates/stash-panel.hbs itself. This is merged into
+ * Crucible's own group-sheet context. */
+export function _prepareStashContext(groupActor, isEditable) {
+  const awaiting = _awaitsConversion(groupActor);
+  const rows = awaiting ? [] : _stashItems(groupActor).map(_prepareRow).sort(_compareRows);
+  const { kept, pile } = _splitSalePile(rows); // SELL PILE
+  const groups = _groupRows(kept);
+  if (pile) groups.push(pile); // SELL PILE
 
   // Denomination chips render highest-value first (pp → cp)
-  const currencyList = Object.entries(crucible?.CONFIG?.currency ?? {})
+  const currencyList = Object.entries(crucible.CONFIG.currency)
     .toSorted((a, b) => b[1].multiplier - a[1].multiplier)
     .map(([key, denom]) => ({ key, ...denom }));
 
+  const isGM = game.user.isGM;
   return {
     groups,
-    isEmpty: items.length === 0,
-    isEditable,
+    isEmpty: !rows.length && !awaiting,
+    awaitingConversion: awaiting,
+    unconverted: (isGM && !awaiting) ? _oldEntries(groupActor).length : 0,
+    canChangeStash: isEditable && !awaiting,
     pool: _getCurrency(groupActor),
     shapedCurrency: _isShapedCurrency(),
     currencyList,
-    isGM: game.user.isGM,
+    isGM,
     canGive: _canGiveToAnyone(groupActor),
-    hasLastSale: !!_readLastSale(groupActor),
+    hasLastSale: _hasLastSale(groupActor), // SELL PILE
     // Role-aware button framing: GM hands out ("give"), player takes ("take")
-    giveActionLabel: game.user.isGM
-      ? game.i18n.localize("CRUCIBLE_PARTY_STASH.GiveToCharacter")
-      : game.i18n.localize("CRUCIBLE_PARTY_STASH.TakeFromStash"),
-    giveActionIcon: game.user.isGM ? "fa-solid fa-hand-holding" : "fa-solid fa-hand-holding-dollar",
+    giveActionLabel: `CRUCIBLE_PARTY_STASH.${isGM ? "GiveToCharacter" : "TakeFromStash"}`,
+    giveActionIcon: isGM ? "fa-solid fa-hand-holding" : "fa-solid fa-hand-holding-dollar",
     formatCurrency: _formatCurrency
   };
 }
 
-/* ─── Drop: accept items INTO the stash ─── */
+/* ─── Actions ───
+ * Uses data-stash-action instead of data-action to prevent Foundry's
+ * ApplicationV2 action system from intercepting clicks. Each handler gets the
+ * group actor and, for buttons on a row, the item's id. */
 
-function _activateStashDropListeners(stashTab, groupActor) {
-  stashTab.addEventListener("dragover", (ev) => {
+const ACTIONS = {
+  currencyTake: _takeCurrency,
+  currencyDeposit: _depositCurrency,
+  currencySplit: _splitCurrency,
+  currencyCreate: _createCurrency,
+  currencyExchange: _exchangeCurrency,
+  open: (groupActor, id) => groupActor.items.get(id)?.sheet.render({ force: true }),
+  editQty: _editQuantity,
+  give: _pickAndGive,
+  remove: _removeItem,
+  ...SALE_ACTIONS // SELL PILE
+};
+
+export function _activateStashListeners(stashTab, groupActor) {
+  stashTab.addEventListener("click", async ev => {
+    const button = ev.target.closest("[data-stash-action]");
+    if (!button) return;
     ev.preventDefault();
-    ev.dataTransfer.dropEffect = "move";
-    stashTab.classList.add("drag-over");
-  });
-
-  stashTab.addEventListener("dragleave", (ev) => {
-    if (!stashTab.contains(ev.relatedTarget)) {
-      stashTab.classList.remove("drag-over");
-    }
-  });
-
-  stashTab.addEventListener("drop", async (ev) => {
-    ev.preventDefault();
-    // stopPropagation prevents the sheet's own drop handler from firing.
-    // This runs before JSON parsing, so even non-Item drops onto the
-    // stash tab are suppressed — harmless since the stash panel doesn't
-    // need to handle other drop types.
     ev.stopPropagation();
-    stashTab.classList.remove("drag-over");
-
-    let data;
-    try { data = JSON.parse(ev.dataTransfer.getData("text/plain")); } catch { return; }
-    if (data.type !== "Item" || data.fromStash) return;
-
-    const item = await Item.implementation.fromDropData(data);
-    if (!item) return;
-
-    // Early capacity check — avoids dialog if full and no merge possible.
-    // Uses same-item (not same-pile) matching so the check does not block a
-    // deposit that the user is about to route into a matching pile.
-    const currentStash = _readStash(groupActor);
-    const incomingData = item.toObject();
-    if (!_checkStashCapacity(currentStash).ok && !currentStash.some(e => _sameStackItem(e, incomingData))) {
-      ui.notifications.warn(game.i18n.format("CRUCIBLE_PARTY_STASH.StashFull", { capacity: game.settings.get(MODULE_ID, "stashCapacity") }));
-      return;
-    }
-
-    const src = item.parent;
-    const srcItemQty = foundry.utils.getProperty(item, "system.quantity") ?? 1;
-    const srcStackable = _isStackable(incomingData);
-
-    // ── Quantity / confirm outside lock ──
-    let chosenQty = 1;
-    if (src instanceof Actor && src.id !== groupActor.id) {
-      if (srcStackable && srcItemQty > 1) {
-        chosenQty = await _promptQuantity(
-          game.i18n.localize("CRUCIBLE_PARTY_STASH.StashQuantity"),
-          srcItemQty,
-          game.i18n.localize("CRUCIBLE_PARTY_STASH.MoveToStash"),
-          1,
-          game.i18n.localize("CRUCIBLE_PARTY_STASH.Move")
-        );
-        if (!chosenQty) return;
-      } else if (game.settings.get(MODULE_ID, "confirmTransfer")) {
-        try {
-          const confirmed = await foundry.applications.api.DialogV2.confirm({
-            window: { title: game.i18n.localize("CRUCIBLE_PARTY_STASH.MoveToStash") },
-            content: `<p>${game.i18n.format("CRUCIBLE_PARTY_STASH.MoveConfirm", { name: item.name, actor: src.name })}</p>`,
-            yes: { label: game.i18n.localize("CRUCIBLE_PARTY_STASH.Move"), icon: "fa-solid fa-box-open" },
-            no: { label: game.i18n.localize("CRUCIBLE_PARTY_STASH.Cancel"), icon: "fa-solid fa-ban" }
-          });
-          if (!confirmed) return;
-        } catch { return; }
+    const id = button.closest("[data-item-id]")?.dataset.itemId;
+    _log("click", button.dataset.stashAction, id);
+    try {
+      await ACTIONS[button.dataset.stashAction]?.(groupActor, id);
+    } catch (err) {
+      if (id && !groupActor.items.has(id)) {
+        ui.notifications.warn("CRUCIBLE_PARTY_STASH.ItemGone", { localize: true });
+        return;
       }
-    }
-
-    // ── Pile choice outside lock ──
-    // Prompt only when the item already exists in BOTH piles; otherwise the
-    // deposit merges into the single pile it already occupies (or starts in
-    // holding). Valueless items can only join the holding pile.
-    const matching = _readStash(groupActor).filter(e => _sameStackItem(e, incomingData));
-    const hasHolding = matching.some(e => !_isForSale(e));
-    const hasSell = matching.some(e => _isForSale(e));
-    let toForSale = false;
-    if (_isSaleable(incomingData)) {
-      if (hasHolding && hasSell) {
-        const picked = await _promptPile(game.i18n.localize("CRUCIBLE_PARTY_STASH.PileTitle"));
-        if (picked === null) return;
-        toForSale = picked;
-      } else if (hasSell && !hasHolding) {
-        toForSale = true;
-      }
-    }
-
-    // ── Stash mutation under lock ──
-    const result = await _stashTransaction(groupActor, async tx => {
-      // Re-validate source — it may have changed while dialogs were open
-      const currentSrc = src instanceof Actor ? game.actors.get(src.id) : null;
-      if (currentSrc) {
-        const currentItem = currentSrc.items.get(item.id);
-        if (!currentItem) {
-          ui.notifications.warn(game.i18n.localize("CRUCIBLE_PARTY_STASH.SourceChanged"));
-          return null;
-        }
-        const currentQty = foundry.utils.getProperty(currentItem, "system.quantity") ?? 1;
-        if (currentQty < chosenQty) {
-          ui.notifications.warn(game.i18n.format("CRUCIBLE_PARTY_STASH.InsufficientQuantity", { available: currentQty }));
-          return null;
-        }
-      }
-
-      const deposited = tx.deposit(incomingData, chosenQty, { forSale: toForSale });
-      if (!deposited) {
-        ui.notifications.warn(game.i18n.format("CRUCIBLE_PARTY_STASH.StashFull", { capacity: tx.capacity.max }));
-        return null;
-      }
-      // ── Source-side mutation: only after the stash write succeeds, and still
-      // under the lock, so a second deposit of the same stack (another dialog
-      // that was open at the same time) sees the reduced quantity. The
-      // remainder is computed from the item's quantity NOW, never from the
-      // quantity captured when the drag started — that stale value used to
-      // hand units back to the source and duplicate items.
-      if (currentSrc && currentSrc.id !== groupActor.id) {
-        tx.afterCommit(async () => {
-          try {
-            const liveItem = currentSrc.items.get(item.id);
-            if (!liveItem) throw new Error("source item no longer exists");
-            const liveQty = foundry.utils.getProperty(liveItem, "system.quantity") ?? 1;
-            if (chosenQty < liveQty) {
-              await currentSrc.updateEmbeddedDocuments("Item", [{ _id: item.id, "system.quantity": liveQty - chosenQty }]);
-            } else {
-              await currentSrc.deleteEmbeddedDocuments("Item", [item.id]);
-            }
-          } catch (err) {
-            console.error(`${MODULE_ID} | Failed to remove item from source after stash write`, err);
-            ui.notifications.error(game.i18n.format("CRUCIBLE_PARTY_STASH.SourceRemovalFailed", { name: item.name }));
-          }
-        });
-      }
-
-      return { name: item.name, merged: deposited.merged, totalQty: deposited.entry.system?.quantity };
-    });
-
-    if (!result) return;
-
-    if (result.merged) {
-      ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.MergedWithStash", { name: result.name, quantity: result.totalQty }));
-    } else {
-      ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.ItemAdded", { name: result.name }));
+      console.error(`${MODULE_ID} | "${button.dataset.stashAction}" failed`, err);
+      ui.notifications.error("CRUCIBLE_PARTY_STASH.ActionFailed", { localize: true });
     }
   });
+
+  // Highlight the tab while something is dragged over it. The drop itself is
+  // handled for the whole sheet: see onDropActorSheetData.
+  stashTab.addEventListener("dragover", () => stashTab.classList.add("drag-over"));
+  stashTab.addEventListener("dragleave", ev => {
+    if (!stashTab.contains(ev.relatedTarget)) stashTab.classList.remove("drag-over");
+  });
+  stashTab.addEventListener("drop", () => stashTab.classList.remove("drag-over"));
 }
 
-/* ─── Edit quantity ───
- * Prompt for a new quantity for a stackable stash entry, then write it
- * under the lock. Dialog happens outside the lock; the entry is
- * re-validated inside since it may have changed while the dialog was open.
- */
-
-async function _editStashQuantity(groupActor, stashId) {
-  // Read outside lock for dialog — entry snapshot may be stale, validated inside lock
-  const entry = _findStashEntry(groupActor, stashId);
-  if (!entry) return;
-
-  const currentQty = entry.system?.quantity ?? 1;
-  const newQty = await _promptQuantity(
+/* The dialog runs outside the lock; the item is looked up again inside. */
+async function _editQuantity(groupActor, id) {
+  const item = groupActor.items.get(id);
+  if (!item) return;
+  const current = item.system.quantity;
+  const quantity = await _promptQuantity(
     game.i18n.localize("CRUCIBLE_PARTY_STASH.EditQuantityLabel"),
     Number.MAX_SAFE_INTEGER,
     game.i18n.localize("CRUCIBLE_PARTY_STASH.EditQuantityTitle"),
-    currentQty,
+    current,
     game.i18n.localize("CRUCIBLE_PARTY_STASH.Confirm")
   );
-  if (newQty === null || newQty === currentQty) return;
-
-  const updated = await _stashTransaction(groupActor, tx => {
-    if (!tx.setQuantity(stashId, newQty)) return null;
-    return tx.get(stashId);
-  });
-
-  if (updated) {
-    ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.QuantityUpdated", {
-      name: updated.name, quantity: newQty
-    }));
-  }
+  if (!quantity || (quantity === current)) return;
+  const done = await _stashTransaction(groupActor, tx => tx.setQuantity(id, quantity));
+  if (done) ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.QuantityUpdated", { name: item.name, quantity }));
 }
 
-/* ─── Move between piles ───
- * Toggle an entry between the holding pile and the Sell Pile. For a stack the
- * user chooses how many units to move; a partial move splits the stack so the
- * remainder stays put. The destination merges into an existing same-item entry
- * already in the target pile, so at most one holding and one Sell Pile stack of
- * an item exist. Dialogs run outside the lock; the entry is re-validated inside.
- */
-async function _moveStashToPile(groupActor, stashId) {
-  const entry = _findStashEntry(groupActor, stashId);
-  if (!entry) return;
+async function _removeItem(groupActor, id) {
+  const removed = await _stashTransaction(groupActor, tx => tx.remove(id));
+  if (removed) ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.ItemRemoved", { name: removed.name }));
+}
 
-  // Defense-in-depth: the control is inert for valueless items, but a crafted
-  // click must not be able to mark one for sale either. An item already in the
-  // pile may always move back out, even if it is now valueless.
-  if (!_isForSale(entry) && !_isSaleable(entry)) {
-    ui.notifications.warn(game.i18n.localize("CRUCIBLE_PARTY_STASH.NoSaleValue"));
+async function _pickAndGive(groupActor, id) {
+  const members = _resolveGroupMembers(groupActor);
+  if (!members.length) {
+    ui.notifications.warn("CRUCIBLE_PARTY_STASH.NoMembers", { localize: true });
     return;
   }
-
-  const currentQty = entry.system?.quantity ?? 1;
-  const toForSale = !_isForSale(entry);
-  const stackable = _isStackable(entry);
-
-  let moveQty = currentQty;
-  if (stackable && currentQty > 1) {
-    moveQty = await _promptQuantity(
-      game.i18n.localize("CRUCIBLE_PARTY_STASH.MovePileQuantity"),
-      currentQty,
-      toForSale
-        ? game.i18n.localize("CRUCIBLE_PARTY_STASH.MoveToSellPile")
-        : game.i18n.localize("CRUCIBLE_PARTY_STASH.MoveToHolding"),
-      currentQty,
-      game.i18n.localize("CRUCIBLE_PARTY_STASH.Confirm")
-    );
-    if (!moveQty) return;
-  }
-
-  const result = await _stashTransaction(groupActor, tx => {
-    const source = tx.get(stashId);
-    if (!source) return null;
-    const sourceQty = source.system?.quantity ?? 1;
-    const qty = Math.min(moveQty, sourceQty);
-    if (qty <= 0) return null;
-
-    // Existing entry of the same item already in the destination pile.
-    const dest = tx.find(e =>
-      e._stashId !== stashId && _sameStackItem(e, source) && _isForSale(e) === toForSale
-    );
-
-    if (qty >= sourceQty) {
-      // Whole entry moves: merge into the destination, or flip its pile in place.
-      if (dest) {
-        tx.setQuantity(dest._stashId, (dest.system?.quantity ?? 1) + sourceQty);
-        tx.remove(stashId);
-      } else {
-        tx.setForSale(stashId, toForSale);
-      }
-    } else {
-      // Partial split: add to (or create) the destination, shave the source.
-      // Capacity is checked before anything changes.
-      if (dest) {
-        tx.setQuantity(dest._stashId, (dest.system?.quantity ?? 1) + qty);
-      } else {
-        const cap = tx.capacity;
-        if (!cap.ok) return { full: true, max: cap.max };
-        tx.add(source, { quantity: qty, forSale: toForSale });
-      }
-      tx.setQuantity(stashId, sourceQty - qty);
-    }
-
-    return { name: source.name, qty, toForSale, partial: qty < sourceQty };
-  });
-
-  if (!result) return;
-  if (result.full) {
-    ui.notifications.warn(game.i18n.format("CRUCIBLE_PARTY_STASH.StashFull", { capacity: result.max }));
+  // Only offer characters this user can actually put things on.
+  const owned = members.filter(a => a.isOwner);
+  if (!owned.length) {
+    ui.notifications.warn("CRUCIBLE_PARTY_STASH.NoOwnedCharacter", { localize: true });
     return;
   }
-  const key = result.toForSale
-    ? (result.partial ? "MovedToSellPilePartial" : "MovedToSellPile")
-    : (result.partial ? "MovedToHoldingPartial" : "MovedToHolding");
-  ui.notifications.info(game.i18n.format(`CRUCIBLE_PARTY_STASH.${key}`, {
-    name: result.name, quantity: result.qty
-  }));
+  // A GM is handing out loot ("give"), a player is helping themselves ("take").
+  const isGM = game.user.isGM;
+  const picked = await _pickRecipient(
+    Object.fromEntries(owned.map(a => [a.id, a.name])),
+    game.i18n.localize(`CRUCIBLE_PARTY_STASH.${isGM ? "GiveItem" : "TakeItem"}`),
+    game.i18n.localize(`CRUCIBLE_PARTY_STASH.${isGM ? "Give" : "Take"}`)
+  );
+  const target = owned.find(a => a.id === picked);
+  if (target) await _giveItem(groupActor, id, target, isGM ? "ItemGiven" : "ItemTaken");
 }
-
-/* ─── Sell All ───
- * GM flow: prompt for the merchant's percentage of value, then vend every Sell
- * Pile entry to the pool. The dialog is a slider + number box with a live
- * payout preview, mirroring the currency Exchange dialog's input wiring.
- */
-async function _promptSellPct(baseTotal, count, max) {
-  const uid = foundry.utils.randomID();
-  const sliderId = `stash-sell-slider-${uid}`;
-  const boxId = `stash-sell-pct-${uid}`;
-  const previewId = `stash-sell-preview-${uid}`;
-  const rootSelector = `.stash-sell-dialog-${uid}`;
-  const initial = 100;
-
-  const contentHTML = `<div class="stash-dialog-content stash-sell-dialog ${rootSelector.slice(1)}">
-    <p class="hint">${game.i18n.format("CRUCIBLE_PARTY_STASH.SellPileSummary", {
-      count, value: _formatCurrency(baseTotal)
-    })}</p>
-    <div class="form-group">
-      <label>${game.i18n.localize("CRUCIBLE_PARTY_STASH.SellPileOfferLabel")}</label>
-      <div class="form-fields stash-sell-amount">
-        <input id="${sliderId}" type="range" min="0" max="${max}" step="1" value="${initial}">
-        <input id="${boxId}" type="number" min="0" max="${max}" step="1" value="${initial}">
-        <span>%</span>
-      </div>
-    </div>
-    <p class="stash-sell-preview" id="${previewId}"></p>
-  </div>`;
-
-  const getPct = () => Math.clamp(Math.trunc(Number(document.getElementById(boxId)?.value ?? 0)), 0, max);
-  const refreshPreview = () => {
-    const el = document.getElementById(previewId);
-    if (!el) return;
-    const pct = getPct();
-    const payout = Math.round(baseTotal * pct / 100);
-    el.textContent = game.i18n.format("CRUCIBLE_PARTY_STASH.SellPilePreview", {
-      offer: _formatCurrency(payout), pct
-    });
-  };
-  const onInput = (ev) => {
-    if (!ev.target.closest?.(rootSelector)) return;
-    if (ev.target.id === sliderId) {
-      const box = document.getElementById(boxId);
-      if (box) box.value = ev.target.value;
-    } else if (ev.target.id === boxId) {
-      const slider = document.getElementById(sliderId);
-      if (slider) slider.value = String(getPct());
-    } else {
-      return;
-    }
-    refreshPreview();
-  };
-  document.addEventListener("input", onInput, true);
-
-  // DialogV2 renders asynchronously relative to this call, so poll for the
-  // field before showing the initial preview.
-  const initPoll = setInterval(() => {
-    if (document.getElementById(boxId)) {
-      clearInterval(initPoll);
-      refreshPreview();
-    }
-  }, 50);
-
-  try {
-    const result = await foundry.applications.api.DialogV2.prompt({
-      window: {
-        title: game.i18n.localize("CRUCIBLE_PARTY_STASH.SellAllTitle"),
-        icon: "fa-solid fa-sack-dollar"
-      },
-      content: contentHTML,
-      ok: {
-        label: game.i18n.localize("CRUCIBLE_PARTY_STASH.SellConfirm"),
-        icon: "fa-solid fa-sack-dollar",
-        callback: () => getPct()
-      },
-      rejectClose: false
-    });
-    return typeof result === "number" ? result : null;
-  } catch (err) {
-    console.error(`${MODULE_ID} | _promptSellPct error:`, err);
-    return null;
-  } finally {
-    clearInterval(initPoll);
-    document.removeEventListener("input", onInput, true);
-  }
-}
-
-async function _sellAll(groupActor) {
-  const entries = _readStash(groupActor).filter(_isForSale);
-  if (!entries.length) {
-    ui.notifications.warn(game.i18n.localize("CRUCIBLE_PARTY_STASH.SellPileEmpty"));
-    return;
-  }
-  const baseTotal = entries.reduce((sum, e) => sum + _itemValueInfo(e).total, 0);
-  const max = Math.max(Number(game.settings.get(MODULE_ID, "sellMultiplierMax")) || 200, 1);
-  const pct = await _promptSellPct(baseTotal, entries.length, max);
-  if (pct === null) return;
-
-  try {
-    const result = await _sellPile(groupActor, pct);
-    if (!result || result.empty) {
-      ui.notifications.warn(game.i18n.localize("CRUCIBLE_PARTY_STASH.SellPileEmpty"));
-      return;
-    }
-    ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.SellAllDone", {
-      count: result.count, amount: _formatCurrency(result.currencyAdded)
-    }));
-  } catch (err) {
-    console.error(`${MODULE_ID} | Sell All failed`, err);
-    ui.notifications.error(game.i18n.localize("CRUCIBLE_PARTY_STASH.SellAllFailed"));
-  }
-}
-
-async function _undoSale(groupActor) {
-  try {
-    const result = await _undoLastSale(groupActor);
-    if (!result || result.none) return;
-    if (result.insufficient) {
-      ui.notifications.warn(game.i18n.localize("CRUCIBLE_PARTY_STASH.UndoBlockedInsufficient"));
-      return;
-    }
-    ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.UndoSaleDone", {
-      count: result.count, amount: _formatCurrency(result.removed)
-    }));
-  } catch (err) {
-    console.error(`${MODULE_ID} | Undo sale failed`, err);
-    ui.notifications.error(game.i18n.localize("CRUCIBLE_PARTY_STASH.UndoSaleFailed"));
-  }
-}
-
-/* ─── Click: Give / Remove ───
- * Uses data-stash-action instead of data-action to prevent Foundry's
- * ApplicationV2 action system from intercepting clicks. */
-
-function _activateStashActionListeners(stashTab, groupActor) {
-  // Prevent draggable parent <li> from eating clicks on control buttons
-  stashTab.addEventListener("mousedown", (ev) => {
-    const control = ev.target.closest("[data-stash-action]");
-    if (control) {
-      ev.stopPropagation();
-    }
-  });
-
-  stashTab.addEventListener("click", async (ev) => {
-    const el = ev.target.closest("[data-stash-action]");
-    _log("click", {
-      target: ev.target,
-      matchedAction: el?.dataset?.stashAction ?? null,
-      stashId: el?.dataset?.stashId ?? null,
-      stashTabConnected: stashTab.isConnected
-    });
-    if (!el) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-
-    const action = el.dataset.stashAction;
-    const stashId = el.dataset.stashId;
-
-    if (action === "currencyTake") {
-      await _takeCurrency(groupActor);
-      return;
-    }
-
-    if (action === "currencyDeposit") {
-      await _depositCurrency(groupActor);
-      return;
-    }
-
-    if (action === "currencySplit") {
-      await _splitCurrency(groupActor);
-      return;
-    }
-
-    if (action === "currencyCreate") {
-      await _createCurrency(groupActor);
-      return;
-    }
-
-    if (action === "currencyExchange") {
-      await _exchangeCurrency(groupActor);
-      return;
-    }
-
-    if (action === "editQty") {
-      // The button is hidden from non-GMs; this guard keeps a crafted click
-      // (devtools, macro) from invoking the dialog anyway.
-      if (!game.user.isGM) return;
-      await _editStashQuantity(groupActor, stashId);
-      return;
-    }
-
-    if (action === "togglePile") {
-      await _moveStashToPile(groupActor, stashId);
-      return;
-    }
-
-    if (action === "sellAll") {
-      if (!game.user.isGM) return;
-      await _sellAll(groupActor);
-      return;
-    }
-
-    if (action === "undoSale") {
-      if (!game.user.isGM) return;
-      await _undoSale(groupActor);
-      return;
-    }
-
-    if (action === "remove") {
-      const removed = await _stashTransaction(groupActor, tx => tx.remove(stashId));
-      if (!removed) return;
-      ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.ItemRemoved", { name: removed.name }));
-      return;
-    }
-
-    if (action === "give") {
-      const actors = _resolveGroupMembers(groupActor);
-
-      if (!actors.length) {
-        ui.notifications.warn(game.i18n.localize("CRUCIBLE_PARTY_STASH.NoMembers"));
-        return;
-      }
-
-      // Giving creates an Item on the recipient, so only characters this user
-      // can actually write to are offered. Without this filter the picker
-      // lists every party member and the transfer fails silently for any the
-      // user doesn't own — the most common case being a player who owns the
-      // group sheet but not their party members' sheets.
-      const writable = actors.filter(a => a.testUserPermission(game.user, "OWNER"));
-      _log("give: recipient candidates", {
-        total: actors.length,
-        writable: writable.length,
-        names: writable.map(a => a.name)
-      });
-      if (!writable.length) {
-        _log("give: ABORT — no writable recipient");
-        ui.notifications.warn(game.i18n.localize("CRUCIBLE_PARTY_STASH.NoOwnedCharacter"));
-        return;
-      }
-
-      // Role-based framing: a GM is handing out loot ("give"), a player is
-      // helping themselves ("take"). Same transfer underneath.
-      const isGM = game.user.isGM;
-      const mode = isGM ? "give" : "take";
-      const pickerTitleKey = isGM ? "GiveItem" : "TakeItem";
-      const doneKey = isGM ? "ItemGiven" : "ItemTaken";
-      const failedKey = isGM ? "GiveFailed" : "TakeFailed";
-
-      const choices = {};
-      for (const actor of writable) choices[actor.id] = actor.name;
-      const recipient = await _pickRecipient(
-        choices,
-        game.i18n.localize(`CRUCIBLE_PARTY_STASH.${pickerTitleKey}`),
-        game.i18n.localize(`CRUCIBLE_PARTY_STASH.${isGM ? "Give" : "Take"}`)
-      );
-      if (!recipient) return;
-
-      const target = game.actors.get(recipient);
-      if (!target) { ui.notifications.error(game.i18n.localize("CRUCIBLE_PARTY_STASH.RecipientNotFound")); return; }
-
-      try {
-        const name = await _initiateTransferToActor(groupActor, stashId, target, { mode });
-        if (name) ui.notifications.info(game.i18n.format(`CRUCIBLE_PARTY_STASH.${doneKey}`, { name, target: target.name }));
-      } catch (err) {
-        // The stash lock logs and rethrows; without this the rejection is
-        // unhandled and the click appears to do nothing at all.
-        console.error(`${MODULE_ID} | ${isGM ? "Give" : "Take"} to ${target.name} failed`, err);
-        ui.notifications.error(game.i18n.format(`CRUCIBLE_PARTY_STASH.${failedKey}`, { target: target.name }));
-      }
-    }
-  });
-
-  stashTab.addEventListener("dragstart", (ev) => {
-    if (ev.target.closest("[data-stash-action]")) {
-      ev.preventDefault();
-      return;
-    }
-    const li = ev.target.closest(".stash-item[data-stash-id]");
-    if (!li) return;
-    const stashId = li.dataset.stashId;
-    const itemData = _findStashEntry(groupActor, stashId);
-    if (!itemData) return;
-    ev.dataTransfer.setData("text/plain", JSON.stringify({
-      type: "Item",
-      data: itemData,
-      fromStash: true,
-      stashId,
-      groupActorId: groupActor.id
-    }));
-  });
-}
-
-export { _prepareStashContext, _activateStashDropListeners, _activateStashActionListeners };

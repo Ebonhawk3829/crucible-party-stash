@@ -1,20 +1,21 @@
 /* ─── Crucible Party Stash ───────────────────────────────────────
- * Entry point: settings, template loading, hook registrations,
- * and the global game.tooltip.deactivate monkey-patch.
+ * Entry point: settings, template loading and hook registrations.
  *
  * Delegates to:
- *   stash-data.mjs    — flag read/write, locking, capacity, stackability
- *   stash-tooltip.mjs — rich item-card tooltips + fallback renderer
- *   stash-transfer.mjs — stash↔hero transfer workflows + drop intercepts
- *   stash-ui.mjs      — stash context builder + event wiring
+ *   stash-data.mjs     — reading and changing the stash and the currency pool
+ *   stash-transfer.mjs — moving items and coin between the stash and characters
+ *   stash-ui.mjs       — what the stash tab shows and what its buttons do
+ *   stash-sale.mjs     — Sell Pile (temporary, until Crucible has trading)
+ *   stash-convert.mjs  — one-time conversion of stashes made by 1.x
+ *   group-shim.mjs     — lets group actors hold weapons and armor
  * ──────────────────────────────────────────────────────────────── */
 
-import { MODULE_ID, canUseStash, _log, _runPendingStashMigrations } from "./stash-data.mjs";
-import { stashTooltip, onExternalDeactivate } from "./stash-tooltip.mjs";
-import { _setupHeroDropInterception, onDropActorSheetData } from "./stash-transfer.mjs";
-import {
-  TEMPLATE_STASH, _prepareStashContext, _activateStashDropListeners, _activateStashActionListeners
-} from "./stash-ui.mjs";
+import { MODULE_ID, canUseStash, _log } from "./stash-data.mjs";
+import { _installGroupStandIns } from "./group-shim.mjs";
+import { _convertStashes } from "./stash-convert.mjs";
+import { onDropActorSheetData } from "./stash-transfer.mjs";
+import { STASH_TEMPLATES, TEMPLATE_STASH, _prepareStashContext, _activateStashListeners } from "./stash-ui.mjs";
+import { _registerSaleSettings } from "./stash-sale.mjs"; // SELL PILE
 
 Hooks.once("init", async () => {
   console.log(`${MODULE_ID} | Initializing`);
@@ -37,15 +38,7 @@ Hooks.once("init", async () => {
     scope: "world", config: true, type: Boolean, default: true
   });
 
-  game.settings.register(MODULE_ID, "sellMultiplierMax", {
-    name: "CRUCIBLE_PARTY_STASH.SellMultiplierMax",
-    hint: "CRUCIBLE_PARTY_STASH.SellMultiplierMaxHint",
-    scope: "world",
-    config: true,
-    type: new foundry.data.fields.NumberField({
-      required: true, integer: true, min: 1, initial: 200
-    })
-  });
+  _registerSaleSettings(); // SELL PILE
 
   game.settings.register(MODULE_ID, "minRole", {
     name: "CRUCIBLE_PARTY_STASH.MinRole",
@@ -69,16 +62,18 @@ Hooks.once("init", async () => {
     scope: "client", config: true, type: Boolean, default: false
   });
 
-  // Bookkeeping for one-shot stash migrations. World-scoped so every client
-  // agrees on what has run, and hidden from the settings UI — it is internal
-  // state, not a user preference. Each entry is a migration id; see
-  // STASH_MIGRATIONS in stash-data.mjs.
+  // Written by 1.x to note which system updates its stash copies had been
+  // refreshed for. Only read now, while converting: see stash-convert.mjs.
   game.settings.register(MODULE_ID, "completedMigrations", {
     scope: "world", config: false, type: Array, default: []
   });
 
-  await foundry.applications.handlebars.loadTemplates([TEMPLATE_STASH]);
+  await foundry.applications.handlebars.loadTemplates(STASH_TEMPLATES);
 });
+
+// The last hook before Foundry builds the world's actors, which happens before
+// `setup`. Any later and stashed weapons and armor would load broken.
+Hooks.once("i18nInit", _installGroupStandIns);
 
 // Patched after `init` so Crucible has finished exposing its API, and before
 // `ready` so no group sheet has rendered yet.
@@ -199,11 +194,6 @@ function _ensureStashTabNav(app, element) {
 Hooks.on("renderCrucibleGroupActorSheet", (app, element) => {
   if (app.actor?.type !== "group") return;
 
-  // Stash entries are immutable between flag writes, and any flag write
-  // triggers a re-render. Clear the tooltip cache so stale rendered cards
-  // from a previous render cycle are never served.
-  stashTooltip.clearCache();
-
   if (!canUseStash()) return;
 
   const section = element.querySelector('.tab[data-group="sheet"][data-tab="stash"]');
@@ -223,66 +213,25 @@ Hooks.on("renderCrucibleGroupActorSheet", (app, element) => {
     role: game.user.role
   });
 
-  _activateStashDropListeners(section, app.actor);
-  _activateStashActionListeners(section, app.actor);
-  stashTooltip.bind(section, app.actor);
-});
-
-Hooks.on("renderActorSheetV2", (app, element) => {
-  if (app.actor?.type === "hero" || app.actor?.type === "adversary") {
-    _setupHeroDropInterception(app, element);
-  }
+  _activateStashListeners(section, app.actor);
 });
 
 Hooks.on("dropActorSheetData", onDropActorSheetData);
 
 Hooks.once("ready", async () => {
-  // Crucible 0.11.0 exposes `crucible.migrating`, a Promise which resolves once
-  // the world is known to be at the current system version. A world which needs
+  // Crucible exposes `crucible.migrating`, a Promise which resolves once the
+  // world is known to be at the current system version. A world which needs
   // migration never resolves it — migration always ends in a page reload, so we
   // resume on the next load against fully migrated data instead.
-  //
-  // We only touch flags on user interaction (drag/drop, transfer), never at
-  // ready, so this is belt-and-braces rather than a live bug. It matters because
-  // 0.11.0's migration force-resets hero talents and re-syncs every owned
-  // equipment item from its compendium source: reading or writing stash flags
-  // mid-migration could persist against half-migrated actors.
-  const migrating = game.system?.migrating;
-  if (migrating instanceof Promise) {
-    _log("ready", { awaiting: "crucible.migrating" });
-    await migrating;
-    _log("ready", { awaiting: "crucible.migrating", resolved: true });
-  }
+  await game.system.migrating;
 
-  // One-shot stash migrations. Runs here rather than at `init` because it
-  // needs `game.actors` populated, compendium packs indexed, and Crucible's
-  // own migration finished — at `init` the upstream data we resync against
-  // may still be the pre-update version.
-  //
-  // Restricted to the active GM so exactly one client writes the flag.
-  if (game.users.activeGM?.isSelf) {
-    const ran = await _runPendingStashMigrations();
-    for (const { id, result } of ran) {
-      if (result.error) {
-        console.error(`${MODULE_ID} | Migration "${id}" failed: ${result.error}`);
-        ui.notifications.error(game.i18n.format("CRUCIBLE_PARTY_STASH.MigrationFailed", { id }));
-      } else if (result.updated > 0) {
-        ui.notifications.info(game.i18n.format("CRUCIBLE_PARTY_STASH.ResyncComplete", {
-          updated: result.updated,
-          skipped: result.skipped
-        }));
-      }
-    }
-  }
+  // Exactly one client converts old stashes. Others wait for the result.
+  if (game.users.activeGM?.isSelf) await _convertStashes();
 
-  console.log(`${MODULE_ID} | Ready. FVTT ${game.version}, Crucible ${game.system?.version}`);
+  // A group imported while the world is running may still have an old stash.
+  Hooks.on("createActor", actor => {
+    if ((actor.type === "group") && game.users.activeGM?.isSelf) _convertStashes([actor]);
+  });
 
-  // MONKEY-PATCH: TooltipManager has no deactivation hook as of v14.367.
-  // The tooltip module owns its state cleanup (onExternalDeactivate);
-  // this entry point owns the global mutation so it's auditable in one place.
-  const _origDeactivate = game.tooltip.deactivate.bind(game.tooltip);
-  game.tooltip.deactivate = function (...args) {
-    onExternalDeactivate();
-    return _origDeactivate(...args);
-  };
+  console.log(`${MODULE_ID} | Ready. FVTT ${game.version}, Crucible ${game.system.version}`);
 });
